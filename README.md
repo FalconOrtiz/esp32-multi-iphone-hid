@@ -14,11 +14,13 @@ A stock NimBLE HID sketch handles one iPhone well and becomes unstable with two 
 | A phone reconnects but receives nothing | A bonded iPhone can encrypt and resubscribe *before* `onConnect` arrives, and those events were lost | The first event creates the slot, whichever event it is |
 | One phone waits for another | Key holds and swipes used `delay()` | Every timed order is a job advanced with `millis()` |
 | A phone's address keeps changing | iOS rotates its Bluetooth address | Orders can target the resolved identity address, which stays the same |
+| The pointer falls short or a key stays held | The phones share one Bluetooth queue, and reports were dropped when it was full | The firmware waits for room and repeats the step; if it cannot send, the reply says so |
 | Corrupted JSON on the serial port | Bluetooth callbacks printed from the other core | Callbacks queue events and only `loop()` prints |
 
 ## Status
 
 - The multi-phone core was tested on a classic ESP32 (ESP32-D0WD-V3) with three iPhones connected. Two-second orders sent to all three finished in about 2.1 s in total, and phones reconnected after Bluetooth was turned off and on.
+- The lock was tested on that same original firmware: an unknown computer could not pair and was disconnected in 5 to 8 seconds, while the paired iPhones stayed connected.
 - This public version removes the wireless control features of the original firmware. It is **compile-tested** for ESP32 and ESP32-S3, but this exact build has not been run on hardware yet. Reports are welcome.
 
 ## Hardware
@@ -62,6 +64,20 @@ The firmware adds a suffix from the board's own address, so you can tell several
 3. In **Settings → General → Keyboard → Hardware Keyboard**, choose the **U.S.** layout.
 4. Turn off auto-correction for hardware keyboards. Otherwise iOS changes the text you send.
 
+## Lock it
+
+Pair all your phones first, then turn the lock on:
+
+```bash
+python host/hid_client.py YOUR_PORT lock
+```
+
+Unknown devices can no longer pair, and any device that does not prove it is a paired phone is disconnected. The lock is saved and survives a restart. To add a phone later, open a pairing window for two minutes:
+
+```bash
+python host/hid_client.py YOUR_PORT pair_window --set seconds=120
+```
+
 ## Try it
 
 ```bash
@@ -94,6 +110,9 @@ python host/hid_client.py YOUR_PORT text --peer aa:bb:cc:dd:ee:ff --set text="He
 | Show or hide the iOS keyboard | `{"op":"eject"}` |
 | Release everything | `{"op":"reset"}` |
 | Accept only known phones / any phone | `{"op":"allow","peer":"aa:bb:cc:dd:ee:ff"}` · `{"op":"allow"}` |
+| Lock / unlock (saved) | `{"op":"lock"}` · `{"op":"lock","enabled":false}` |
+| Allow new pairings for a while (up to 300 s, 0 closes it) | `{"op":"pair_window","seconds":120}` |
+| Delete one pairing | `{"op":"forget","peer":"aa:bb:cc:dd:ee:ff"}` |
 | Start advertising | `{"op":"advertise"}` |
 | Disconnect the selected phone | `{"op":"disconnect"}` |
 | Delete all pairings | `{"op":"unpair"}` |
@@ -109,7 +128,8 @@ python host/hid_client.py YOUR_PORT text --peer aa:bb:cc:dd:ee:ff --set text="He
 ## Security
 
 - Only the USB serial port accepts orders. There is no Wi-Fi or Bluetooth control channel. If you add one, require authentication: whoever can send orders can type on every paired phone.
-- Pairing uses "Just Works", so any nearby device can pair while a slot is free. Pair your phones, then use `allow` for each one. The `allow` list is not saved: send it again after a restart.
+- Pairing uses "Just Works", so any nearby device can pair while a slot is free. The lock is **off** on a new board: pair your phones, then send `lock`. During a pairing window any nearby device can pair, so keep it short.
+- While locked, `unpair` and `allow` are refused. `status` counts the attempts in `rejectedPairings` and `rejectedStrangers`.
 - The USB vendor and product IDs are placeholders. Do not ship products with them.
 
 Use it only with devices you own or have permission to control, and follow the terms of the apps you use.
@@ -121,7 +141,8 @@ Convierte un ESP32 en teclado y puntero Bluetooth para **hasta tres iPhones a la
 1. Compila y graba el firmware con los comandos de [Build and flash](#build-and-flash).
 2. Empareja cada iPhone en **Ajustes → Bluetooth**, de uno en uno.
 3. Activa **AssistiveTouch**, elige el teclado físico **EE. UU.** y desactiva la autocorrección del teclado físico.
-4. Prueba con `python host/hid_client.py TU_PUERTO status`.
+4. Cierra el candado con `python host/hid_client.py TU_PUERTO lock`: desde entonces solo entran los teléfonos ya emparejados. Para añadir otro, usa `pair_window`.
+5. Prueba con `python host/hid_client.py TU_PUERTO status`.
 
 Solo acepta órdenes por USB. El núcleo se probó con tres iPhones; esta versión pública compila para ESP32 y ESP32-S3, pero aún no se ha probado en una placa.
 

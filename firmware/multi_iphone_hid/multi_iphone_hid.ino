@@ -8,6 +8,7 @@
 #include <ArduinoJson.h>
 #include <NimBLEDevice.h>
 #include <NimBLEHIDDevice.h>
+#include <Preferences.h>
 #if CONFIG_IDF_TARGET_ESP32
 #include "esp_bt.h"
 #endif
@@ -25,7 +26,7 @@ static const char *kMfr = "ESP32 HID";
 static const uint16_t kVid = 0xFFFF;
 static const uint16_t kPid = 0x0002;
 static const uint16_t kVersion = 0x0100;
-static const char *kFirmware = "multi-iphone-hid/1.0.0";
+static const char *kFirmware = "multi-iphone-hid/1.1.0";
 static uint32_t lastAdvCheck = 0;
 static uint8_t advFails = 0;
 static uint16_t recoveries = 0;
@@ -75,6 +76,8 @@ struct PeerJob {
   uint16_t totalSteps = 0;
   int ax = 0;
   int ay = 0;
+  bool stalled = false;
+  uint32_t stalledSince = 0;
   uint32_t nextAt = 0;
   bool okAcc = true;
 };
@@ -121,6 +124,37 @@ static String evtQueue[kEvtQueueCap];
 static volatile size_t evtQHead = 0;
 static volatile size_t evtQTail = 0;
 static portMUX_TYPE evtQMux = portMUX_INITIALIZER_UNLOCKED;
+
+// Lock: once on, only phones that are already paired can stay connected.
+static constexpr uint32_t kStrangerGraceMs = 8000;  // a known phone encrypts in 1-2 s
+static Preferences prefs;
+static volatile bool locked = false;
+static volatile bool pairWindowOpen = false;
+static uint32_t pairWindowUntil = 0;
+static volatile uint32_t rejectedPairings = 0;
+static uint32_t rejectedStrangers = 0;
+static ble_store_read_fn *storeReadBase = nullptr;
+static ble_hs_reset_fn *hostResetBase = nullptr;
+static ble_hs_sync_fn *hostSyncBase = nullptr;
+static volatile bool hostUp = false;  // false while NimBLE restores identities after a reset
+
+static bool pairingAllowed() { return !locked || pairWindowOpen; }
+
+// NimBLE scans the peer keys (address ANY) in two cases: at start, to restore
+// identities, and on a pairing request, to see if there is room. An error in the
+// second case rejects the request before any key is created and before an existing
+// bond is replaced. A known phone reconnecting is looked up by its own address.
+static int lockedStoreRead(int objType, const union ble_store_key *key, union ble_store_value *value) {
+  static const ble_addr_t any = {0, {0}};
+  if (objType == BLE_STORE_OBJ_TYPE_PEER_SEC && hostUp && !pairingAllowed() &&
+      ble_addr_cmp(&key->sec.peer_addr, &any) == 0) {
+    rejectedPairings++;
+    return BLE_HS_EREJECT;
+  }
+  return storeReadBase(objType, key, value);
+}
+static void onHostReset(int reason) { hostUp = false; if (hostResetBase) hostResetBase(reason); }
+static void onHostSync() { hostUp = true; if (hostSyncBase) hostSyncBase(); }
 
 static bool enqueueEvent(const String &json) {
   bool ok = false;
@@ -302,6 +336,7 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     p->mtu = mtu;
     portEXIT_CRITICAL(&peersMux);
     eventFor(slot, enc ? "authenticated" : "auth-failed");
+    if (!pairingAllowed() && !(enc && bond)) server->disconnect(info.getConnHandle());
   }
   void onIdentity(NimBLEConnInfo &info) override {
     LinkState *p = adoptPeer(info);
@@ -391,7 +426,10 @@ public:
   }
 };
 
-static bool sendHidNotify(uint8_t slot, NimBLECharacteristic *chr, const uint8_t *data, size_t len, bool requireSub) {
+// The phones share one BLE queue. Wait for room instead of dropping the report: a
+// lost release leaves a key or a finger held down.
+static constexpr uint32_t kNotifyWaitMs = 90;  // three 30 ms connection intervals
+static bool sendHidNotify(uint8_t slot, NimBLECharacteristic *chr, const uint8_t *data, size_t len, bool requireSub, uint32_t waitMs = kNotifyWaitMs) {
   LinkState &p = peers[slot];
   if (!p.connected || p.connHandle == BLE_HS_CONN_HANDLE_NONE) return false;
   if (requireSub) {
@@ -399,7 +437,10 @@ static bool sendHidNotify(uint8_t slot, NimBLECharacteristic *chr, const uint8_t
     if (!sub) { p.lastNotifyRc = -1; return false; }
   }
   bool ok = chr->notify(data, len, p.connHandle);
-  if (!ok) { delay(6); ok = chr->notify(data, len, p.connHandle); }
+  for (uint32_t t0 = millis(); !ok && p.connected && millis() - t0 < waitMs;) {
+    delay(3);
+    ok = chr->notify(data, len, p.connHandle);
+  }
   if (ok) { p.notifyOk++; p.lastNotifyRc = 0; }
   else { p.notifyFail++; p.lastNotifyRc = -2; }
   return ok;
@@ -419,11 +460,11 @@ static bool keyboardRelease(uint8_t slot) {
   return sendHidNotify(slot, inKeyboard, p.kbReport, sizeof(p.kbReport), true);
 }
 
-static bool mouseReport(uint8_t slot, int16_t dx, int16_t dy, int8_t wheel) {
+static bool mouseReport(uint8_t slot, int16_t dx, int16_t dy, int8_t wheel, uint32_t waitMs = kNotifyWaitMs) {
   LinkState &p = peers[slot];
   uint8_t r[6] = {p.mouseButtons, (uint8_t)(dx & 0xFF), (uint8_t)((dx >> 8) & 0xFF),
                   (uint8_t)(dy & 0xFF), (uint8_t)((dy >> 8) & 0xFF), (uint8_t)wheel};
-  return sendHidNotify(slot, inMouse, r, sizeof(r), true);
+  return sendHidNotify(slot, inMouse, r, sizeof(r), true, waitMs);
 }
 
 static bool consumerReport(uint8_t slot, uint16_t usage) {
@@ -544,6 +585,10 @@ static void fillStatus(JsonDocument &doc) {
     pe["lastNotifyRc"] = peers[i].lastNotifyRc;
     pe["active"] = (i == activePeer);
   }
+  doc["locked"] = locked;
+  doc["pairWindow"] = pairWindowOpen;
+  doc["rejectedPairings"] = rejectedPairings;
+  doc["rejectedStrangers"] = rejectedStrangers;
   doc["recoveries"] = recoveries;
   doc["advFails"] = advFails;
   doc["maxConns"] = CONFIG_BT_NIMBLE_MAX_CONNECTIONS;
@@ -582,15 +627,23 @@ static void busy(JsonDocument &reply) {
   reply["error"] = "peer busy";
 }
 
+static constexpr uint32_t kGlideStallMs = 400;
 static bool glideStep(uint8_t slot, PeerJob &j) {
   int i = (int)j.stepsDone + 1;
   int tx = (int)lroundf(((float)j.dx * (float)i) / (float)j.totalSteps);
   int ty = (int)lroundf(((float)j.dy * (float)i) / (float)j.totalSteps);
   int16_t sx = (int16_t)constrain(tx - j.ax, -32767, 32767);
   int16_t sy = (int16_t)constrain(ty - j.ay, -32767, 32767);
+  // Queue full: repeat this step on the next turn, or the pointer would fall short.
+  if ((sx != 0 || sy != 0) && !mouseReport(slot, sx, sy, 0, 0)) {
+    if (!j.stalled) { j.stalled = true; j.stalledSince = millis(); }
+    if (millis() - j.stalledSince < kGlideStallMs) return true;
+    j.okAcc = false;
+    return false;
+  }
+  j.stalled = false;
   j.ax = tx;
   j.ay = ty;
-  if (sx != 0 || sy != 0) mouseReport(slot, sx, sy, 0);
   j.stepsDone = (uint16_t)i;
   return j.stepsDone < j.totalSteps;
 }
@@ -686,7 +739,7 @@ static void advanceJobs() {
           uint16_t holdPerChar = (j.holdMs > 40) ? 40 : j.holdMs;
           j.nextAt = now + holdPerChar;
         } else if (j.phase == 1) {
-          keyboardRelease(slot);
+          if (!keyboardRelease(slot)) { finishJob(j, false, "notify failed"); break; }
           j.phase = 2;
           j.nextAt = now + j.gapMs;
         } else {
@@ -699,7 +752,7 @@ static void advanceJobs() {
       }
       case JOB_GLIDE: {
         if (!glideStep(slot, j)) {
-          finishJob(j, true, nullptr);
+          finishJob(j, j.okAcc, j.okAcc ? nullptr : "notify failed");
         } else {
           j.nextAt = now + j.gapMs;
         }
@@ -721,8 +774,9 @@ static void advanceJobs() {
         if (j.phase == 3) {
           p.mouseButtons = 0;
           p.pressReleaseAt = 0;
-          mouseReport(slot, 0, 0, 0);
-          finishJob(j, true, nullptr);
+          bool ok = mouseReport(slot, 0, 0, 0);
+          j.okAcc = j.okAcc && ok;
+          finishJob(j, j.okAcc, j.okAcc ? nullptr : "notify failed");
         }
         break;
       }
@@ -750,6 +804,43 @@ static void handle(const String &raw) {
   if (op.length() == 0 && !req["name"].isNull()) op = "name";
   if (op.length() == 0 && !req["text"].isNull()) op = "text";
   if (op.length() == 0 && !req["usage"].isNull()) op = "key";
+
+  // Before the peer lookup: "forget" also works on phones that are not connected.
+  if (op == "lock" || op == "pair_window" || op == "forget") {
+    if (op == "lock") {
+      locked = req["enabled"] | true;
+      pairWindowOpen = false;
+      prefs.begin("hid", false);
+      prefs.putBool("locked", locked);
+      prefs.end();
+    } else if (op == "pair_window") {
+      uint32_t secs = req["seconds"] | 120;
+      if (secs > 300) secs = 300;
+      pairWindowUntil = millis() + secs * 1000;
+      pairWindowOpen = secs > 0;
+      reply["seconds"] = secs;
+    } else {
+      String target = req["peer"] | "";
+      target.trim();
+      target.toLowerCase();
+      bool found = false;
+      for (int i = NimBLEDevice::getNumBonds() - 1; i >= 0; i--) {
+        NimBLEAddress addr = NimBLEDevice::getBondedAddress(i);
+        char text[18];
+        fmtAddrLower(addr, text);
+        if (target == text) found = NimBLEDevice::deleteBond(addr);
+      }
+      if (!found) { fail(reply, "bond not found"); emit(reply); return; }
+    }
+    fillStatus(reply);
+    emit(reply);
+    return;
+  }
+  if (locked && (op == "unpair" || op == "allow")) {
+    fail(reply, "locked: send {\"op\":\"lock\",\"enabled\":false} first");
+    emit(reply);
+    return;
+  }
 
   String peerArg = req["peer"] | "";
   peerArg.trim();
@@ -1029,6 +1120,17 @@ void setup() {
   NimBLEDevice::setSecurityAuth(true, false, true);
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
 
+  prefs.begin("hid", true);
+  locked = prefs.getBool("locked", false);
+  prefs.end();
+  storeReadBase = ble_hs_cfg.store_read_cb;
+  hostResetBase = ble_hs_cfg.reset_cb;
+  hostSyncBase = ble_hs_cfg.sync_cb;
+  hostUp = true;  // init() returns once the host is synced
+  ble_hs_cfg.reset_cb = onHostReset;
+  ble_hs_cfg.sync_cb = onHostSync;
+  ble_hs_cfg.store_read_cb = lockedStoreRead;
+
   server = NimBLEDevice::createServer();
   server->setCallbacks(new ServerCallbacks(), false);
   server->advertiseOnDisconnect(true);
@@ -1096,12 +1198,21 @@ void loop() {
   while (dequeueEvent(evt)) {
     Serial.println(evt);
   }
+  if (pairWindowOpen && (int32_t)(millis() - pairWindowUntil) >= 0) pairWindowOpen = false;
   for (uint8_t i = 0; i < kMaxPeers; i++) {
     if (!peers[i].connected) continue;
     if (peers[i].pressReleaseAt != 0 && (int32_t)(millis() - peers[i].pressReleaseAt) >= 0) {
       peers[i].pressReleaseAt = 0;
       peers[i].mouseButtons = 0;
       mouseReport(i, 0, 0, 0);
+    }
+    if (!pairingAllowed() && !(peers[i].encrypted && peers[i].bonded) &&
+        (millis() - peers[i].connectedAt) > kStrangerGraceMs) {
+      rejectedStrangers++;
+      peers[i].connectedAt = millis();
+      eventFor(i, "stranger-rejected");
+      server->disconnect(peers[i].connHandle);
+      continue;
     }
     if (!readyFor(i) && peers[i].connectedAt && (millis() - peers[i].connectedAt) > 15000) {
       recoveries++;
