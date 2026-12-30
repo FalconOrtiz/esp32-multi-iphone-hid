@@ -19,12 +19,15 @@
 // Toque nativo (status: "tapOnce":1 y "boot"): esquina, recorrido y pulsacion en una orden.
 //   {"op":"tap","order":N,"boot":B,"pin":8,"pinCounts":4000,"settleMs":45,
 //    "dx":200,"dy":400,"step":16,"delayMs":9,"holdMs":60}
-// "order" (tap, click, flick): numero unico por toque. Cada numero se ejecuta como mucho
+// Arrastre nativo (status: "dragOnce":1): dx/dy con el boton pulsado y pausa antes de soltar.
+//   {"op":"drag","dx":0,"dy":-400,"holdMs":60,"dwellMs":120,"step":16,"delayMs":15}
+//   Opcional, para llegar antes al punto de partida: "pin", "pinCounts", "settleMs", "fromDx", "fromDy".
+// "order" (tap, click, flick, drag): numero unico por toque. Cada numero se ejecuta como mucho
 // una vez desde este arranque; repetirlo devuelve el resultado guardado. Con "ask":true
 // nunca ejecuta: si el numero no habia llegado, queda anulado.
 // Seguridad (solo por USB; el candado viene puesto de fabrica y se guarda en flash):
 //   {"op":"lock","enabled":true}      solo ordenes por USB y ningun emparejamiento nuevo
-//   {"op":"pair_window","seconds":120} admite un telefono nuevo durante ese rato (0 = cerrar)
+//   {"op":"pair_window","seconds":120} admite UN telefono nuevo durante ese rato (0 = cerrar)
 //   {"op":"forget","peer":"aa:.."}    borra el emparejamiento de un telefono
 //   {"op":"group","name":"Group A"}   nombre del grupo que sirve este dongle
 //   {"op":"wol","mac":"YOUR_PC_MAC"}   magic packet (WiFi STA, then off)
@@ -64,29 +67,64 @@
 #define FARM_BLE_NAME "Farm Keyboard"
 #endif
 
+// --- Limites NimBLE (build_opt.h) ---
+// En ESP32-S3 sdkconfig.h pisa los CONFIG_BT_NIMBLE_*; los MYNEWT_VAL_* de bonds y
+// CCCDs si respetan -D (van con #ifndef). Si build_opt.h no se aplico, no compila.
+static_assert(MYNEWT_VAL(BLE_STORE_MAX_BONDS) >= 6, "build_opt.h not applied: need 6 bonds (rebuild with --clean)");
+static_assert(MYNEWT_VAL(BLE_STORE_MAX_CCCDS) >= 48, "build_opt.h not applied: need 48 CCCDs (rebuild with --clean)");
+static_assert(MYNEWT_VAL(BLE_MAX_CONNECTIONS) >= 3, "need 3 BLE connections");
+// nimconfig.h (NimBLE-Arduino 2.5.1) redefine MYNEWT_VAL_MSYS_1_BLOCK_COUNT sin #ifndef.
+// En ESP32 clasico entra por CONFIG_BT_NIMBLE_MSYS1_BLOCK_COUNT; en S3 el pool se
+// amplia en setup() (growMsysPool) hasta FARM_MSYS_1_BLOCK_COUNT.
+#ifndef FARM_MSYS_1_BLOCK_COUNT
+#error "build_opt.h not applied: FARM_MSYS_1_BLOCK_COUNT missing"
+#endif
+static_assert(FARM_MSYS_1_BLOCK_COUNT >= 48, "need 48 msys_1 blocks");
+static_assert(MYNEWT_VAL(MSYS_1_BLOCK_COUNT) > 0, "msys_1 pool disabled");
+#if !defined(CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT)
+static_assert(MYNEWT_VAL(MSYS_1_BLOCK_COUNT) >= 48, "build_opt.h not applied: need 48 msys_1 blocks");
+#endif
+
+// --- Control remoto (GATT f41c0003/f41c0004 y TCP 7300): fuera del binario por defecto ---
+#ifdef FARM_ENABLE_REMOTE_CONTROL
+#ifndef FARM_REMOTE_TOKEN
+#error "FARM_ENABLE_REMOTE_CONTROL needs FARM_REMOTE_TOKEN in secrets.h"
+#endif
+static_assert(sizeof(FARM_REMOTE_TOKEN) > 16, "FARM_REMOTE_TOKEN must be at least 16 characters");
+#endif
+
 String gBleName = FARM_BLE_NAME;
 static const char *kMfr = "IRE Falcon";
 static const uint16_t kVid = 0xFFFF;
 static const uint16_t kPid = 0x0002;
 static const uint16_t kVersion = 0x0302;
-static const char *kFirmware = "falcon-hid-dongle/3.4.2";
-// IreOS Agent Remote Mode GATT Service (f41c0001-...):
+#define FARM_FW_VERSION "3.5.0"
+static const char *kFirmware = "falcon-hid-dongle/" FARM_FW_VERSION;
+// IreOS Agent GATT Service (f41c0001-...):
 //  - f41c0002 (READ|NOTIFY): 1 Hz keepalive keeps IreOS Agent alive in iOS background (zero Screen Recording)
-//  - f41c0003 (WRITE|WRITE_NR): Direct BLE JSON-line command ingress from iPhone (no PC/USB needed!)
-//  - f41c0004 (NOTIFY): Direct BLE JSON-line reply egress to iPhone
+//  Only with FARM_ENABLE_REMOTE_CONTROL (encrypted link + FARM_REMOTE_TOKEN):
+//  - f41c0003 (WRITE|WRITE_ENC): BLE JSON-line command ingress from iPhone
+//  - f41c0004 (NOTIFY): BLE JSON-line reply egress to iPhone
 static const char *kKeepaliveSvcUuid = "f41c0001-7e52-4b1a-9a40-10e500000000";
 static const char *kKeepaliveChrUuid = "f41c0002-7e52-4b1a-9a40-10e500000000";
+static WiFiUDP wolUdp;
+#ifdef FARM_ENABLE_REMOTE_CONTROL
 static const char *kRemoteCmdChrUuid = "f41c0003-7e52-4b1a-9a40-10e500000000";
 static const char *kRemoteRepChrUuid = "f41c0004-7e52-4b1a-9a40-10e500000000";
 static const uint16_t kTcpBridgePort = 7300;
-static WiFiUDP wolUdp;
 static WiFiServer tcpServer(kTcpBridgePort);
 static WiFiClient tcpClient;
+#endif
 static Preferences prefs;
+#ifdef FARM_ENABLE_REMOTE_CONTROL
 static bool wifiRemoteEnabled = false;
 static String wifiSsid;
 static String wifiPass;
 static uint32_t lastWifiCheckMs = 0;
+static bool tcpAuthed = false;
+static uint32_t tcpSession = 0;       // cambia con cada cliente: un reply viejo no va al siguiente
+static uint32_t tcpAcceptedAt = 0;
+#endif
 
 // --- Candado: ordenes solo por USB y solo los telefonos ya emparejados ---
 static constexpr uint32_t kStrangerGraceMs = 8000;  // un telefono conocido cifra en 1-2 s
@@ -98,6 +136,7 @@ static volatile uint32_t rejectedPairings = 0;
 static volatile uint32_t rejectedCommands = 0;
 static uint32_t rejectedStrangers = 0;
 static ble_store_read_fn *storeReadBase = nullptr;
+static ble_store_write_fn *storeWriteBase = nullptr;
 static ble_hs_reset_fn *hostResetBase = nullptr;
 static ble_hs_sync_fn *hostSyncBase = nullptr;
 static volatile bool hostUp = false;  // falso mientras NimBLE restaura identidades tras un reset
@@ -114,8 +153,10 @@ static NimBLECharacteristic *inMouse;
 static NimBLECharacteristic *inConsumer;
 static NimBLECharacteristic *outLeds;
 static NimBLECharacteristic *keepaliveChr;
+#ifdef FARM_ENABLE_REMOTE_CONTROL
 static NimBLECharacteristic *remoteCmdChr;
 static NimBLECharacteristic *remoteRepChr;
+#endif
 
 // Sink de respuesta: por donde vuelve el JSON (USB serie, GATT BLE, o TCP Wi-Fi).
 enum ReplySink : uint8_t { SINK_SERIAL = 0, SINK_BLE = 1, SINK_TCP = 2 };
@@ -133,7 +174,8 @@ enum PeerJobType : uint8_t {
   JOB_CLICK,    // click: press -> hold (min 60) -> release
   JOB_CONSUMER, // consumer: usage -> hold -> 0
   JOB_EJECT,    // eject: 0x00B8 -> 40 ms -> 0
-  JOB_TAP       // tap: esquina -> pausa -> pasos DDA -> press -> hold -> release
+  JOB_TAP,      // tap: esquina -> pausa -> pasos DDA -> press -> hold -> release
+  JOB_DRAG      // drag: [esquina -> acercamiento] -> press -> hold -> pasos DDA -> pausa -> release
 };
 
 // --- Ordenes numeradas: cada numero se ejecuta como mucho una vez ---
@@ -156,9 +198,11 @@ static uint32_t bootId = 1;
 struct PeerJob {
   PeerJobType type = JOB_NONE;
   uint8_t phase = 0;
-  uint64_t reqId = 0;           // id del request para el reply correlacionado (0 = sin id)
+  String reqId;                 // id del request en JSON para el reply correlacionado ("" = sin id)
   ReplySink sink = SINK_SERIAL; // sink de origen donde vuelve el reply
+  uint32_t sinkSession = 0;     // sesion TCP de origen
   uint8_t slot = 0;             // peer dueno de este job
+  uint32_t gen = 0;             // generacion del slot al arrancar: otro telefono en el slot no lo hereda
   // key / keys / click / consumer / eject
   uint8_t usages[6] = {0};
   uint8_t usageCount = 0;
@@ -173,13 +217,16 @@ struct PeerJob {
   uint8_t pinLeft = 0;
   uint16_t pinCounts = 0;
   uint16_t settleMs = 0;
+  // drag
+  int dragDx = 0;
+  int dragDy = 0;
+  uint16_t dwellMs = 0;
   // text
   String text;
   size_t idx = 0;
-  uint8_t gapMs = 12;
+  uint8_t gapMs = 15;
   uint16_t typed = 0;
   String skipped;
-  bool budgetHit = false;
   uint32_t startAt = 0;
   // glide / flick
   int dx = 0;
@@ -196,7 +243,13 @@ struct PeerJob {
   bool okAcc = true;
 };
 
+// Bits de pending_release: canal cuyo informe de "soltar" aun no ha salido.
+enum : uint8_t { REL_KEYBOARD = 1, REL_MOUSE = 2, REL_CONSUMER = 4 };
+enum ConnParamsState : uint8_t { CP_IDLE = 0, CP_WAITING = 1, CP_DONE = 2 };
+
 struct LinkState {
+  uint32_t generation = 0;  // sube en cada alta y baja del slot; sobrevive al borrado
+  uint32_t epoch = 0;       // enlace BLE vivo que ocupa el slot (ver liveLinks)
   bool connected = false;
   bool encrypted = false;
   bool bonded = false;
@@ -211,12 +264,18 @@ struct LinkState {
   char otaAddr[18] = {0};   // direccion OTA actual (RPA rotativa de iOS)
   uint8_t kbReport[8] = {0};  // reporte de teclado PROPIO de este peer
   uint8_t mouseButtons = 0;   // botones de raton PROPIOS de este peer
+  uint8_t pending_release = 0;  // REL_* pendientes: loop() reintenta hasta que salgan
+  uint32_t releaseRetryAt = 0;
+  bool remoteAuthed = false;
   uint8_t leds = 0;
   uint32_t connectedAt = 0;
   uint32_t pressReleaseAt = 0;   // auto-release de press_for (por peer)
-  uint32_t connParamsAt = 0;     // momento diferido para pedir connParams
-  bool connParamsSent = false;
+  uint32_t connParamsAt = 0;     // momento diferido para pedir connParams (o limite de espera)
+  uint8_t connParamsState = CP_IDLE;
+  uint8_t connParamsTries = 0;   // peticiones ya hechas
   uint16_t connIntervalUnits = 0; // en pasos de 1.25 ms
+  uint16_t connLatency = 0;
+  uint16_t connTimeoutUnits = 0;  // en pasos de 10 ms
   uint16_t mtu = 23;
   uint32_t notifyOk = 0;
   uint32_t notifyFail = 0;
@@ -228,24 +287,82 @@ struct LinkState {
 // `peers[]` guarda hasta kMaxPeers conexiones BLE independientes. Cada orden HID
 // se enruta por slot explicito (`activePeer` = objetivo de la orden serie actual);
 // no hay macro alias para evitar carreras Core0/Core1 sobre el peer "activo".
+// `loop()` es el UNICO dueno de peers[]. Los callbacks NimBLE solo encolan eventos POD.
 static constexpr uint8_t kMaxPeers = 3;
 static LinkState peers[kMaxPeers];
 static uint8_t activePeer = 0;                                // slot objetivo de la orden actual
-static uint16_t lastBleWriterHandle = BLE_HS_CONN_HANDLE_NONE; // sink de respuesta para cmds BLE
-static portMUX_TYPE peersMux = portMUX_INITIALIZER_UNLOCKED;  // protege peers[] (Core0 callbacks vs Core1 loop)
+static uint32_t replyEpoch = 0;                               // enlace al que vuelve un reply BLE
+static uint32_t replySession = 0;                             // sesion TCP a la que vuelve un reply
 
-// Contador de desbordes del store NVS de CCCDs. Con build_opt.h (MAX_CCCDS=48)
-// deberia quedar en 0; si crece, el 2/3er iPhone esta expulsando bonds via
-// ble_gap_unpair_oldest_except (la causa raiz del 1er iPhone que "se cae").
+// Contador de desbordes del store NVS. Con build_opt.h (6 bonds, 48 CCCDs) deberia
+// quedar en 0; si crece, se rechazo un registro nuevo en vez de expulsar un bond.
 static volatile uint32_t storeOverflows = 0;
 
-// Cola de eventos Core0 -> Core1: ningun callback NimBLE toca Serial directamente
-// (intercalaba bytes con las respuestas de loop() y corrompia las linhas JSON).
-static constexpr size_t kEvtQueueCap = 24;
-static String evtQueue[kEvtQueueCap];
-static volatile size_t evtQHead = 0;
-static volatile size_t evtQTail = 0;
-static portMUX_TYPE evtQMux = portMUX_INITIALIZER_UNLOCKED;
+// --- Eventos BLE Core0 -> Core1 ---
+enum BleEvtType : uint8_t {
+  EVT_CONNECT, EVT_DISCONNECT, EVT_AUTH, EVT_IDENTITY, EVT_CONN_PARAMS, EVT_MTU,
+  EVT_SUBSCRIBE, EVT_LEDS, EVT_PAIRED
+};
+enum ChrId : uint8_t { CHR_OTHER, CHR_KEYBOARD, CHR_MOUSE, CHR_CONSUMER, CHR_KEEPALIVE, CHR_REMOTE_REP };
+
+struct BleEvt {
+  uint8_t type;
+  uint8_t chr;
+  bool encrypted;
+  bool bonded;
+  uint16_t handle;
+  uint16_t interval;
+  uint16_t latency;
+  uint16_t timeout;
+  uint16_t mtu;
+  uint16_t value;   // subValue, leds+1 (0 = sin dato)
+  int32_t reason;
+  uint32_t epoch;
+  uint32_t at;
+  ble_addr_t id;
+  ble_addr_t ota;
+};
+static constexpr UBaseType_t kBleEvtCap = 64;
+static constexpr UBaseType_t kBleEvtReserve = 16;  // hueco reservado a altas, bajas y cifrado
+static QueueHandle_t bleEvtQueue = nullptr;
+static volatile uint32_t bleEvtDropped = 0;
+static volatile bool bleEvtLost = false;
+
+// Enlaces vivos segun NimBLE, en el instante del callback. NimBLE reutiliza handles:
+// la epoca evita que loop() escriba al telefono siguiente antes de procesar la baja.
+struct LiveLink { uint16_t handle; uint32_t epoch; };
+static constexpr uint8_t kLiveLinks = MYNEWT_VAL(BLE_MAX_CONNECTIONS) + 1;
+static LiveLink liveLinks[kLiveLinks];
+static uint32_t liveEpochSeq = 0;
+static portMUX_TYPE liveMux = portMUX_INITIALIZER_UNLOCKED;
+
+static uint32_t liveEpoch(uint16_t h, bool create) {
+  uint32_t e = 0;
+  portENTER_CRITICAL(&liveMux);
+  for (uint8_t i = 0; i < kLiveLinks && !e; i++)
+    if (liveLinks[i].epoch && liveLinks[i].handle == h) e = liveLinks[i].epoch;
+  if (!e && create) {
+    for (uint8_t i = 0; i < kLiveLinks && !e; i++) {
+      if (liveLinks[i].epoch) continue;
+      if (++liveEpochSeq == 0) liveEpochSeq = 1;
+      e = liveEpochSeq;
+      liveLinks[i].handle = h;
+      liveLinks[i].epoch = e;
+    }
+  }
+  portEXIT_CRITICAL(&liveMux);
+  return e;
+}
+static uint32_t liveDrop(uint16_t h) {
+  uint32_t e = 0;
+  portENTER_CRITICAL(&liveMux);
+  for (uint8_t i = 0; i < kLiveLinks; i++) {
+    if (liveLinks[i].epoch && liveLinks[i].handle == h) { e = liveLinks[i].epoch; liveLinks[i].epoch = 0; }
+  }
+  portEXIT_CRITICAL(&liveMux);
+  return e;
+}
+static bool linkAlive(uint16_t h, uint32_t epoch) { return epoch != 0 && liveEpoch(h, false) == epoch; }
 
 static bool pairingAllowed() { return !locked || pairWindowOpen; }
 
@@ -263,24 +380,30 @@ static int lockedStoreRead(int objType, const union ble_store_key *key, union bl
   }
   return storeReadBase(objType, key, value);
 }
+static void postBleEvt(const BleEvt &ev, bool critical) {
+  if (!bleEvtQueue) return;
+  if (!critical && uxQueueSpacesAvailable(bleEvtQueue) <= kBleEvtReserve) { bleEvtDropped++; return; }
+  if (xQueueSend(bleEvtQueue, &ev, 0) != pdTRUE) {
+    bleEvtDropped++;
+    if (critical) bleEvtLost = true;
+  }
+}
+
+// Un bond nuevo (o renovado) solo se escribe al terminar un emparejamiento; reconectar
+// no escribe. Se cierra la ventana aqui mismo para que no entre un segundo telefono.
+static int pairStoreWrite(int objType, const union ble_store_value *value) {
+  int rc = storeWriteBase(objType, value);
+  if (rc == 0 && objType == BLE_STORE_OBJ_TYPE_PEER_SEC && pairWindowOpen) {
+    pairWindowOpen = false;
+    BleEvt ev = {};
+    ev.type = EVT_PAIRED;
+    ev.id = value->sec.peer_addr;
+    postBleEvt(ev, false);
+  }
+  return rc;
+}
 static void onHostReset(int reason) { hostUp = false; if (hostResetBase) hostResetBase(reason); }
 static void onHostSync() { hostUp = true; if (hostSyncBase) hostSyncBase(); }
-
-static bool enqueueEvent(const String &json) {
-  bool ok = false;
-  portENTER_CRITICAL(&evtQMux);
-  size_t next = (evtQHead + 1) % kEvtQueueCap;
-  if (next != evtQTail) { evtQueue[evtQHead] = json; evtQHead = next; ok = true; }
-  portEXIT_CRITICAL(&evtQMux);
-  return ok;
-}
-static bool dequeueEvent(String &out) {
-  bool ok = false;
-  portENTER_CRITICAL(&evtQMux);
-  if (evtQTail != evtQHead) { out = evtQueue[evtQTail]; evtQueue[evtQTail] = ""; evtQTail = (evtQTail + 1) % kEvtQueueCap; ok = true; }
-  portEXIT_CRITICAL(&evtQMux);
-  return ok;
-}
 
 // MAC permanente (resuelta via IRK) vs RPA actual. idAddr es estable entre
 // reconexiones; otaAddr rota. Ambas se guardan en minusculas (17 chars + NUL).
@@ -316,86 +439,94 @@ static LinkState *peerByAddress(const String &a) {
   }
   return nullptr;
 }
+static LinkState *peerByEpoch(uint32_t e) {
+  if (!e) return nullptr;
+  for (uint8_t i = 0; i < kMaxPeers; i++)
+    if (peers[i].connected && peers[i].epoch == e) return &peers[i];
+  return nullptr;
+}
+static const char *peerName(const LinkState &p) { return p.idAddr[0] ? p.idAddr : p.otaAddr; }
 static bool readyFor(uint8_t slot) {
   LinkState &p = peers[slot];
   return p.connected && (p.subKeyboard || p.subMouse);
 }
 
-// Thread-safe command ring buffer so BLE GATT onWrite never blocks inside NimBLE callback task.
 static ReplySink activeSink = SINK_SERIAL;
+static String line;
+
+#ifdef FARM_ENABLE_REMOTE_CONTROL
+// Ordenes GATT: cada una viaja con el enlace que la escribio. Solo la tarea host
+// escribe en la cola y solo loop() la lee, asi que el String no necesita cerrojo.
+struct BleCmd { uint32_t epoch; String cmd; };
 static constexpr size_t kBleQueueCap = 12;
-static String bleCmdQueue[kBleQueueCap];
+static BleCmd bleCmdQueue[kBleQueueCap];
 static volatile size_t bleQHead = 0;
 static volatile size_t bleQTail = 0;
-static portMUX_TYPE bleQMux = portMUX_INITIALIZER_UNLOCKED;
-
-static bool enqueueBleCmd(const String &cmd) {
-  bool ok = false;
-  portENTER_CRITICAL(&bleQMux);
-  size_t next = (bleQHead + 1) % kBleQueueCap;
-  if (next != bleQTail) {
-    bleCmdQueue[bleQHead] = cmd;
-    bleQHead = next;
-    ok = true;
-  }
-  portEXIT_CRITICAL(&bleQMux);
-  return ok;
-}
-
-static bool dequeueBleCmd(String &out) {
-  bool ok = false;
-  portENTER_CRITICAL(&bleQMux);
-  if (bleQTail != bleQHead) {
-    out = bleCmdQueue[bleQTail];
-    bleCmdQueue[bleQTail] = "";
-    bleQTail = (bleQTail + 1) % kBleQueueCap;
-    ok = true;
-  }
-  portEXIT_CRITICAL(&bleQMux);
-  return ok;
-}
-
-static String line;
 static String tcpLine;
+
+static bool enqueueBleCmd(uint32_t epoch, const String &cmd) {
+  size_t next = (bleQHead + 1) % kBleQueueCap;
+  if (next == bleQTail) return false;
+  bleCmdQueue[bleQHead].epoch = epoch;
+  bleCmdQueue[bleQHead].cmd = cmd;
+  __sync_synchronize();
+  bleQHead = next;
+  return true;
+}
+
+static bool dequeueBleCmd(uint32_t &epoch, String &out) {
+  if (bleQTail == bleQHead) return false;
+  __sync_synchronize();
+  epoch = bleCmdQueue[bleQTail].epoch;
+  out = bleCmdQueue[bleQTail].cmd;
+  bleCmdQueue[bleQTail].cmd = "";
+  __sync_synchronize();
+  bleQTail = (bleQTail + 1) % kBleQueueCap;
+  return true;
+}
+#endif
 
 static void emit(JsonDocument &doc) {
   String out;
   serializeJson(doc, out);
+#ifdef FARM_ENABLE_REMOTE_CONTROL
   if (activeSink == SINK_BLE) {
-    LinkState *w = peerByHandle(lastBleWriterHandle);
-    if (w && w->subRemoteRep && remoteRepChr) {
-      remoteRepChr->setValue((uint8_t *)out.c_str(), out.length());
-      remoteRepChr->notify(lastBleWriterHandle);
+    LinkState *w = peerByEpoch(replyEpoch);
+    if (w && w->subRemoteRep && w->encrypted && remoteRepChr && linkAlive(w->connHandle, w->epoch)) {
+      remoteRepChr->notify((const uint8_t *)out.c_str(), out.length(), w->connHandle);
     }
     // Mirror compact reply to USB Serial when attached for diagnostics.
     Serial.println(out);
     return;
   }
   if (activeSink == SINK_TCP) {
-    if (tcpClient && tcpClient.connected()) {
+    if (replySession == tcpSession && tcpClient && tcpClient.connected()) {
       tcpClient.println(out);
     }
     return;
   }
+#endif
   Serial.println(out);
 }
 
-// Evento desde un callback NimBLE (Core 0): se encola y loop() (Core 1) lo
-// imprime por Serial. Ningun callback toca Serial directamente (intercalaba
-// bytes con las respuestas de loop y corrompia las linhas JSON de UART0).
+// Solo desde loop(): ningun callback toca Serial.
+static void emitEvent(JsonDocument &doc) {
+  String out;
+  serializeJson(doc, out);
+  Serial.println(out);
+}
+
 static void eventFor(uint8_t slot, const char *name) {
   JsonDocument doc;
   doc["event"] = name;
   LinkState &p = peers[slot];
-  doc["peer"] = p.idAddr[0] ? p.idAddr : p.otaAddr;
+  doc["peer"] = peerName(p);
   doc["handle"] = p.connHandle;
   doc["connected"] = p.connected;
   doc["encrypted"] = p.encrypted;
   doc["bonded"] = p.bonded;
   doc["subscribed"] = p.subKeyboard || p.subMouse || p.subConsumer;
-  String out;
-  serializeJson(doc, out);
-  enqueueEvent(out);
+  emitEvent(doc);
 }
 
 static bool startAdv() {
@@ -421,208 +552,168 @@ static void syncAdvertising() {
   if (!adv->isAdvertising()) adv->start();
 }
 
-// Slot de esta conexion; lo crea si aun no existe. Un iPhone con bond puede cifrar y
-// restaurar sus suscripciones ANTES de que NimBLE entregue onConnect: el primer evento
-// que llegue crea el slot y los siguientes lo reutilizan sin borrarlo.
-static LinkState *adoptPeer(NimBLEConnInfo &info) {
-  uint16_t h = info.getConnHandle();
-  if (LinkState *known = peerByHandle(h)) return known;
-  uint8_t slot = kMaxPeers;
-  for (uint8_t i = 0; i < kMaxPeers; i++) if (!peers[i].connected) { slot = i; break; }
-  if (slot == kMaxPeers) return nullptr; // lleno: NUNCA pisa a otro peer
-  char ota[18], id[18];
-  fmtAddrLower(info.getAddress(), ota);
-  fmtAddrLower(info.getIdAddress(), id);
-  uint16_t itvl = info.getConnInterval();
-  uint16_t mtu = info.getMTU();
-  bool enc = info.isEncrypted(), bond = info.isBonded();
-  uint32_t now = millis();
-  portENTER_CRITICAL(&peersMux);
-  peers[slot] = LinkState();
-  peers[slot].connHandle = h;
-  peers[slot].encrypted = enc;
-  peers[slot].bonded = bond;
-  strcpy(peers[slot].otaAddr, ota);
-  strcpy(peers[slot].idAddr, id);
-  peers[slot].idResolved = id[0] != 0;
-  peers[slot].connectedAt = now;
-  peers[slot].connParamsAt = now + 1500; // connParams diferidos (tras SMP/discovery)
-  peers[slot].connIntervalUnits = itvl;
-  peers[slot].mtu = mtu;
-  peers[slot].connected = true;
-  portEXIT_CRITICAL(&peersMux);
-  return &peers[slot];
+// ble_gap_unpair devuelve EBUSY si el bond tiene IRK y se esta anunciando.
+static void stopAdv() {
+  NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
+  if (adv) adv->stop();
+}
+static int unpairBond(const NimBLEAddress &addr) {
+  stopAdv();
+  int rc = ble_gap_unpair(addr.getBase());
+  if (rc == BLE_HS_EBUSY) {  // NimBLE pudo reanudar el anuncio tras una conexion fallida
+    stopAdv();
+    rc = ble_gap_unpair(addr.getBase());
+  }
+  return rc;
+}
+
+// --- Callbacks NimBLE (tarea host): copian el estado a un evento POD y vuelven ---
+static void postLinkEvt(uint8_t type, NimBLEConnInfo &info, bool create, bool critical,
+                        uint8_t chr = CHR_OTHER, uint16_t value = 0, int32_t reason = 0) {
+  BleEvt ev = {};
+  ev.type = type;
+  ev.handle = info.getConnHandle();
+  ev.epoch = type == EVT_DISCONNECT ? liveDrop(ev.handle) : liveEpoch(ev.handle, create);
+  if (!ev.epoch && type != EVT_DISCONNECT) {
+    if (create) { bleEvtDropped++; server->disconnect(ev.handle); }
+    return;
+  }
+  ev.chr = chr;
+  ev.value = value;
+  ev.reason = reason;
+  ev.encrypted = info.isEncrypted();
+  ev.bonded = info.isBonded();
+  ev.interval = info.getConnInterval();
+  ev.latency = info.getConnLatency();
+  ev.timeout = info.getConnTimeout();
+  ev.mtu = type == EVT_DISCONNECT ? 0 : info.getMTU();
+  ev.at = millis();
+  ev.id = *info.getIdAddress().getBase();
+  ev.ota = *info.getAddress().getBase();
+  postBleEvt(ev, critical);
 }
 
 class ServerCallbacks : public NimBLEServerCallbacks {
-  void onConnect(NimBLEServer *srv, NimBLEConnInfo &info) override {
-    LinkState *p = adoptPeer(info);
-    if (!p) { srv->disconnect(info.getConnHandle()); return; }
-    uint8_t slot = (uint8_t)(p - peers);
-    // No secuestrar la sesion activa: solo cambiar el objetivo si el peer activo
-    // no esta conectado/suscrito (evita desviar teclas del 1er iPhone al conectar el 2o).
-    if (!readyFor(activePeer)) activePeer = slot;
-    advFails = 0;
-    eventFor(slot, "connected");
-    syncAdvertising(); // reanudar anuncio si quedan slots libres (multi-bond)
-  }
+  void onConnect(NimBLEServer *, NimBLEConnInfo &info) override { postLinkEvt(EVT_CONNECT, info, true, true); }
   void onDisconnect(NimBLEServer *, NimBLEConnInfo &info, int reason) override {
-    LinkState *p = peerByHandle(info.getConnHandle());
-    uint8_t slot = p ? (uint8_t)(p - peers) : 0;
-    char peerAddr[18] = {0};
-    if (p) {
-      strcpy(peerAddr, p->idAddr[0] ? p->idAddr : p->otaAddr);
-      portENTER_CRITICAL(&peersMux);
-      *p = LinkState();
-      portEXIT_CRITICAL(&peersMux);
-    }
-    activePeer = countConnected() ? firstConnectedIdx() : 0;
-    JsonDocument doc;
-    doc["event"] = "disconnected";
-    doc["reason"] = reason;
-    if (peerAddr[0]) doc["peer"] = peerAddr;
-    String out;
-    serializeJson(doc, out);
-    enqueueEvent(out);
-    // NimBLE restarts advertising after this callback (advertiseOnDisconnect).
-    lastAdvCheck = millis();
-    syncAdvertising();
+    postLinkEvt(EVT_DISCONNECT, info, false, true, CHR_OTHER, 0, reason);
   }
   void onAuthenticationComplete(NimBLEConnInfo &info) override {
-    LinkState *p = adoptPeer(info);
-    if (!p) return;
-    uint8_t slot = (uint8_t)(p - peers);
-    char id[18], ota[18];
-    fmtAddrLower(info.getIdAddress(), id);
-    fmtAddrLower(info.getAddress(), ota);
-    uint16_t itvl = info.getConnInterval();
-    uint16_t mtu = info.getMTU();
-    bool enc = info.isEncrypted(), bond = info.isBonded();
-    portENTER_CRITICAL(&peersMux);
-    p->encrypted = enc;
-    p->bonded = bond;
-    strcpy(p->idAddr, id);
-    strcpy(p->otaAddr, ota);
-    p->idResolved = id[0] != 0;
-    p->connIntervalUnits = itvl;
-    p->mtu = mtu;
-    portEXIT_CRITICAL(&peersMux);
-    eventFor(slot, enc ? "authenticated" : "auth-failed");
-    if (!pairingAllowed() && !(enc && bond)) server->disconnect(info.getConnHandle());
+    postLinkEvt(EVT_AUTH, info, true, true);
+    if (!pairingAllowed() && !(info.isEncrypted() && info.isBonded())) server->disconnect(info.getConnHandle());
   }
-  void onIdentity(NimBLEConnInfo &info) override {
-    LinkState *p = adoptPeer(info);
-    if (!p) return;
-    uint8_t slot = (uint8_t)(p - peers);
-    char id[18], ota[18];
-    fmtAddrLower(info.getIdAddress(), id);
-    fmtAddrLower(info.getAddress(), ota);
-    portENTER_CRITICAL(&peersMux);
-    strcpy(p->idAddr, id);
-    strcpy(p->otaAddr, ota);
-    p->idResolved = id[0] != 0;
-    portEXIT_CRITICAL(&peersMux);
-    eventFor(slot, "identity");
-  }
-  void onConnParamsUpdate(NimBLEConnInfo &info) override {
-    LinkState *p = peerByHandle(info.getConnHandle());
-    if (!p) return;
-    portENTER_CRITICAL(&peersMux);
-    p->connIntervalUnits = info.getConnInterval();
-    portEXIT_CRITICAL(&peersMux);
-  }
+  void onIdentity(NimBLEConnInfo &info) override { postLinkEvt(EVT_IDENTITY, info, true, true); }
+  void onConnParamsUpdate(NimBLEConnInfo &info) override { postLinkEvt(EVT_CONN_PARAMS, info, false, false); }
   void onMTUChange(uint16_t MTU, NimBLEConnInfo &info) override {
-    LinkState *p = peerByHandle(info.getConnHandle());
-    if (!p) return;
-    portENTER_CRITICAL(&peersMux);
-    p->mtu = MTU;
-    portEXIT_CRITICAL(&peersMux);
+    postLinkEvt(EVT_MTU, info, false, false, CHR_OTHER, MTU);
   }
 };
 
+static uint8_t chrIdOf(NimBLECharacteristic *chr) {
+  if (chr == inKeyboard) return CHR_KEYBOARD;
+  if (chr == inMouse) return CHR_MOUSE;
+  if (chr == inConsumer) return CHR_CONSUMER;
+  if (chr == keepaliveChr) return CHR_KEEPALIVE;
+#ifdef FARM_ENABLE_REMOTE_CONTROL
+  if (chr == remoteRepChr) return CHR_REMOTE_REP;
+#endif
+  return CHR_OTHER;
+}
+
 class ReportCallbacks : public NimBLECharacteristicCallbacks {
   void onSubscribe(NimBLECharacteristic *chr, NimBLEConnInfo &info, uint16_t subValue) override {
-    bool on = subValue != 0;
     // Una baja llega tambien al desconectar: no debe crear un slot fantasma.
-    LinkState *p = on ? adoptPeer(info) : peerByHandle(info.getConnHandle());
-    if (!p) return;
-    const char *chrName = chr == inKeyboard ? "keyboard" : chr == inMouse ? "mouse" :
-                          chr == inConsumer ? "consumer" : chr == keepaliveChr ? "keepalive" :
-                          chr == remoteRepChr ? "remote_rep" : "other";
-    uint16_t rid = chr == inKeyboard ? RID_KEYBOARD : chr == inMouse ? RID_MOUSE :
-                   chr == inConsumer ? RID_CONSUMER : 0;
-    portENTER_CRITICAL(&peersMux);
-    if (chr == inKeyboard) p->subKeyboard = on;
-    else if (chr == inMouse) p->subMouse = on;
-    else if (chr == inConsumer) p->subConsumer = on;
-    else if (chr == keepaliveChr) p->subKeepalive = on;
-    else if (chr == remoteRepChr) p->subRemoteRep = on;
-    portEXIT_CRITICAL(&peersMux);
-    JsonDocument doc;
-    doc["event"] = on ? "subscribed" : "unsubscribed";
-    doc["peer"] = p->idAddr[0] ? p->idAddr : p->otaAddr;
-    doc["handle"] = info.getConnHandle();
-    doc["chr"] = chrName;
-    doc["rid"] = rid;
-    doc["subValue"] = subValue;
-    String out;
-    serializeJson(doc, out);
-    enqueueEvent(out);
+    postLinkEvt(EVT_SUBSCRIBE, info, subValue != 0, true, chrIdOf(chr), subValue);
   }
 };
 
 class LedCallbacks : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic *chr, NimBLEConnInfo &info) override {
     NimBLEAttValue v = chr->getValue();
-    LinkState *p = peerByHandle(info.getConnHandle());
-    if (!p) return;
-    if (v.size()) {
-      portENTER_CRITICAL(&peersMux);
-      p->leds = v[0];
-      portEXIT_CRITICAL(&peersMux);
-    }
-    JsonDocument doc;
-    doc["event"] = "leds";
-    doc["peer"] = p->idAddr[0] ? p->idAddr : p->otaAddr;
-    doc["value"] = p->leds;
-    String out;
-    serializeJson(doc, out);
-    enqueueEvent(out);
+    postLinkEvt(EVT_LEDS, info, false, false, CHR_OTHER, v.size() ? (uint16_t)(v[0] + 1) : 0);
   }
 };
 
-// Callbacks de dispositivo: cuenta los desbordes del store NVS de CCCDs y registra
-// el ultimo obj_type. Se registra ANTES de NimBLEDevice::init (ver setup).
+// Store lleno: se rechaza el registro nuevo. El manejador por defecto expulsaba el
+// bond mas antiguo (el 1er iPhone que "se caia"). Se registra ANTES de init (ver setup).
 class DeviceCallbacks : public NimBLEDeviceCallbacks {
 public:
   int onStoreStatus(struct ble_store_status_event *event, void *arg) override {
-    if (event->event_code == BLE_STORE_EVENT_OVERFLOW) {
+    (void)arg;
+    if (event->event_code == BLE_STORE_EVENT_OVERFLOW || event->event_code == BLE_STORE_EVENT_FULL) {
       storeOverflows++;
     }
-    return NimBLEDeviceCallbacks::onStoreStatus(event, arg);
+    return BLE_HS_ENOMEM;
   }
 };
+
+// Amplia el pool msys_1 (informes HID pequenos) hasta FARM_MSYS_1_BLOCK_COUNT cuando
+// nimconfig.h ignoro el -D. Se llama tras init y antes de anunciar.
+static uint16_t msysBlocks = 0;
+static void growMsysPool() {
+  struct os_mempool_info info;
+  struct os_mempool *mp = nullptr;
+  while ((mp = os_mempool_info_get_next(mp, &info)) != nullptr) {
+    if (strcmp(info.omi_name, "msys_1") != 0) continue;
+#if MYNEWT_VAL(MSYS_1_BLOCK_COUNT) < FARM_MSYS_1_BLOCK_COUNT
+    static os_membuf_t extra[OS_MEMPOOL_SIZE(FARM_MSYS_1_BLOCK_COUNT - MYNEWT_VAL(MSYS_1_BLOCK_COUNT),
+                                             OS_MEMPOOL_BLOCK_SZ(MYNEWT_VAL(MSYS_1_BLOCK_SIZE)))];
+    const uint32_t stride = OS_ALIGN(OS_MEMPOOL_BLOCK_SZ(mp->mp_block_size), OS_ALIGNMENT);
+    uint8_t *blk = (uint8_t *)extra;
+    while (mp->mp_num_blocks < FARM_MSYS_1_BLOCK_COUNT && blk + stride <= (uint8_t *)extra + sizeof(extra)) {
+      os_sr_t sr;
+      OS_ENTER_CRITICAL(sr);
+      mp->mp_num_blocks++;
+      mp->mp_min_free++;
+      OS_EXIT_CRITICAL(sr);
+      os_memblock_put(mp, blk);
+      blk += stride;
+    }
+#endif
+    msysBlocks = mp->mp_num_blocks;
+    return;
+  }
+}
 
 // Envio HID directo por peer con validacion REAL de notify(): payload propio en
 // os_mbuf (sin buffer compartido), espera a que la cola se vacie (los 3 peers
 // comparten mbufs; un release perdido deja la tecla o el dedo pulsados), y
 // contador notifyOk/notifyFail por peer (cero falsos "ok: true").
 static const uint32_t kNotifyWaitMs = 90;  // 3 intervalos de conexion de 30 ms
+
+static bool isSubscribed(const LinkState &p, NimBLECharacteristic *chr) {
+  return (chr == inKeyboard) ? p.subKeyboard : (chr == inMouse) ? p.subMouse : p.subConsumer;
+}
+static uint8_t releaseBit(NimBLECharacteristic *chr) {
+  return (chr == inKeyboard) ? REL_KEYBOARD : (chr == inMouse) ? REL_MOUSE : REL_CONSUMER;
+}
+
 static bool sendHidNotify(uint8_t slot, NimBLECharacteristic *chr, const uint8_t *data, size_t len, bool requireSub, uint32_t waitMs = kNotifyWaitMs) {
   LinkState &p = peers[slot];
   if (!p.connected || p.connHandle == BLE_HS_CONN_HANDLE_NONE) return false;
-  if (requireSub) {
-    bool sub = (chr == inKeyboard) ? p.subKeyboard : (chr == inMouse) ? p.subMouse : p.subConsumer;
-    if (!sub) { p.lastNotifyRc = -1; return false; }
-  }
-  bool ok = chr->notify(data, len, p.connHandle);
-  for (uint32_t t0 = millis(); !ok && p.connected && millis() - t0 < waitMs;) {
+  if (requireSub && !isSubscribed(p, chr)) { p.lastNotifyRc = -1; return false; }
+  bool ok = linkAlive(p.connHandle, p.epoch) && chr->notify(data, len, p.connHandle);
+  for (uint32_t t0 = millis(); !ok && millis() - t0 < waitMs && linkAlive(p.connHandle, p.epoch);) {
     delay(3);
-    ok = chr->notify(data, len, p.connHandle);
+    ok = linkAlive(p.connHandle, p.epoch) && chr->notify(data, len, p.connHandle);
   }
-  if (ok) { p.notifyOk++; p.lastNotifyRc = 0; }
-  else { p.notifyFail++; p.lastNotifyRc = -2; }
+  if (ok) {
+    p.notifyOk++;
+    p.lastNotifyRc = 0;
+    p.pending_release &= (uint8_t)~releaseBit(chr);  // cada informe lleva el estado completo del canal
+  } else { p.notifyFail++; p.lastNotifyRc = -2; }
   return ok;
+}
+
+// Si "soltar" no sale, queda pendiente y loop() lo reintenta: la tecla no se queda pulsada.
+static bool sendRelease(uint8_t slot, NimBLECharacteristic *chr, const uint8_t *data, size_t len, uint32_t waitMs) {
+  if (sendHidNotify(slot, chr, data, len, true, waitMs)) return true;
+  LinkState &p = peers[slot];
+  if (p.connected && isSubscribed(p, chr)) {
+    p.pending_release |= releaseBit(chr);
+    p.releaseRetryAt = millis() + 15;
+  }
+  return false;
 }
 
 static bool keyboardPress(uint8_t slot, uint8_t mods, const uint8_t *usages, size_t n) {
@@ -633,10 +724,10 @@ static bool keyboardPress(uint8_t slot, uint8_t mods, const uint8_t *usages, siz
   return sendHidNotify(slot, inKeyboard, p.kbReport, sizeof(p.kbReport), true);
 }
 
-static bool keyboardRelease(uint8_t slot) {
+static bool keyboardRelease(uint8_t slot, uint32_t waitMs = kNotifyWaitMs) {
   LinkState &p = peers[slot];
   memset(p.kbReport, 0, sizeof(p.kbReport));
-  return sendHidNotify(slot, inKeyboard, p.kbReport, sizeof(p.kbReport), true);
+  return sendRelease(slot, inKeyboard, p.kbReport, sizeof(p.kbReport), waitMs);
 }
 
 static bool mouseReport(uint8_t slot, int16_t dx, int16_t dy, int8_t wheel, uint32_t waitMs = kNotifyWaitMs) {
@@ -646,9 +737,36 @@ static bool mouseReport(uint8_t slot, int16_t dx, int16_t dy, int8_t wheel, uint
   return sendHidNotify(slot, inMouse, r, sizeof(r), true, waitMs);
 }
 
+static bool mouseRelease(uint8_t slot, uint32_t waitMs = kNotifyWaitMs) {
+  peers[slot].mouseButtons = 0;
+  static const uint8_t r[6] = {0};
+  return sendRelease(slot, inMouse, r, sizeof(r), waitMs);
+}
+
 static bool consumerReport(uint8_t slot, uint16_t usage) {
   uint8_t r[2] = {(uint8_t)(usage & 0xFF), (uint8_t)(usage >> 8)};
   return sendHidNotify(slot, inConsumer, r, sizeof(r), true);
+}
+
+static bool consumerRelease(uint8_t slot, uint32_t waitMs = kNotifyWaitMs) {
+  static const uint8_t r[2] = {0};
+  return sendRelease(slot, inConsumer, r, sizeof(r), waitMs);
+}
+
+// Pendientes que se pueden enviar ya (un canal dado de baja espera a que vuelva).
+static uint8_t releasable(const LinkState &p) {
+  uint8_t m = 0;
+  if (p.subKeyboard) m |= REL_KEYBOARD;
+  if (p.subMouse) m |= REL_MOUSE;
+  if (p.subConsumer) m |= REL_CONSUMER;
+  return p.pending_release & m;
+}
+
+static void retryReleases(uint8_t slot) {
+  const uint8_t m = releasable(peers[slot]);
+  if (m & REL_KEYBOARD) keyboardRelease(slot, 0);
+  if (m & REL_MOUSE) mouseRelease(slot, 0);
+  if (m & REL_CONSUMER) consumerRelease(slot, 0);
 }
 
 // US layout, ASCII 0x20..0x7E → (usage, shift). Host may bypass with raw usages.
@@ -775,6 +893,7 @@ static void fillStatus(JsonDocument &doc) {
 #endif
   doc["firmware"] = kFirmware;
   doc["tapOnce"] = 1;
+  doc["dragOnce"] = 1;
   doc["boot"] = bootId;
   doc["name"] = gBleName.c_str();
   doc["advertising"] = NimBLEDevice::getAdvertising()->isAdvertising();
@@ -801,6 +920,7 @@ static void fillStatus(JsonDocument &doc) {
     pe["idAddr"] = peers[i].idAddr;
     pe["otaAddr"] = peers[i].otaAddr;
     pe["handle"] = peers[i].connHandle;
+    pe["gen"] = peers[i].generation;
     pe["connected"] = peers[i].connected;
     pe["bonded"] = peers[i].bonded;
     pe["encrypted"] = peers[i].encrypted;
@@ -809,6 +929,9 @@ static void fillStatus(JsonDocument &doc) {
     pe["subscribedMouse"] = peers[i].subMouse;
     pe["subscribedConsumer"] = peers[i].subConsumer;
     pe["connIntervalMs"] = peers[i].connIntervalUnits * 1.25f;
+    pe["connTimeoutMs"] = peers[i].connTimeoutUnits * 10;
+    pe["busy"] = peers[i].job.type != JOB_NONE;
+    pe["pendingRelease"] = peers[i].pending_release;
     pe["mtu"] = peers[i].mtu;
     pe["notifyOk"] = peers[i].notifyOk;
     pe["notifyFail"] = peers[i].notifyFail;
@@ -816,7 +939,11 @@ static void fillStatus(JsonDocument &doc) {
     pe["active"] = (i == activePeer);
   }
   doc["voiceover"] = "off";
+#ifdef FARM_ENABLE_REMOTE_CONTROL
   doc["remoteBleCmd"] = !locked;
+#else
+  doc["remoteBleCmd"] = false;
+#endif
   doc["group"] = groupName;
   doc["locked"] = locked;
   doc["pairWindow"] = pairWindowOpen;
@@ -825,6 +952,7 @@ static void fillStatus(JsonDocument &doc) {
   doc["rejectedStrangers"] = rejectedStrangers;
   doc["subKeepalive"] = a.subKeepalive;
   doc["subRemoteRep"] = a.subRemoteRep;
+#ifdef FARM_ENABLE_REMOTE_CONTROL
   doc["wifiEnabled"] = wifiRemoteEnabled;
   doc["wifiConnected"] = wifiRemoteEnabled && WiFi.status() == WL_CONNECTED;
   if (wifiRemoteEnabled && WiFi.status() == WL_CONNECTED) {
@@ -832,20 +960,34 @@ static void fillStatus(JsonDocument &doc) {
     doc["wifiRssi"] = WiFi.RSSI();
     doc["tcpPort"] = kTcpBridgePort;
   }
+#else
+  doc["wifiEnabled"] = false;
+  doc["wifiConnected"] = false;
+#endif
   doc["recoveries"] = recoveries;
   doc["advFails"] = advFails;
   // Diagnostico de compile-time NimBLE (verifica que build_opt.h se aplico de verdad).
-  doc["maxConns"] = CONFIG_BT_NIMBLE_MAX_CONNECTIONS;
-  doc["maxBonds"] = CONFIG_BT_NIMBLE_MAX_BONDS;
-  doc["maxCccds"] = CONFIG_BT_NIMBLE_MAX_CCCDS;
+  doc["maxConns"] = MYNEWT_VAL(BLE_MAX_CONNECTIONS);
+  doc["maxBonds"] = MYNEWT_VAL(BLE_STORE_MAX_BONDS);
+  doc["maxCccds"] = MYNEWT_VAL(BLE_STORE_MAX_CCCDS);
+  doc["msysBlocks"] = msysBlocks;
   doc["storeOverflows"] = storeOverflows;
+  doc["bleEvtDropped"] = bleEvtDropped;
   doc["freeHeap"] = ESP.getFreeHeap();
   doc["uptimeMs"] = millis();
 }
 
+#ifdef FARM_ENABLE_REMOTE_CONTROL
+static void closeTcpClient() {
+  if (tcpClient) tcpClient.stop();
+  tcpAuthed = false;
+  tcpLine = "";
+  tcpSession++;
+}
+
 static void startOrStopWifiRemote() {
   if (locked || !wifiRemoteEnabled || wifiSsid.length() == 0) {
-    if (tcpClient) tcpClient.stop();
+    closeTcpClient();
     tcpServer.stop();
     WiFi.disconnect(true, true);
     WiFi.mode(WIFI_OFF);
@@ -860,15 +1002,30 @@ static void startOrStopWifiRemote() {
 
 class RemoteCmdCallbacks : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic *chr, NimBLEConnInfo &info) override {
-    if (locked) { rejectedCommands++; return; } // con candado, ordenes solo por USB
-    lastBleWriterHandle = info.getConnHandle(); // la respuesta vuelve a quien escribio
+    // Con candado, ordenes solo por USB. Sin cifrar no se acepta nada.
+    if (locked || !info.isEncrypted() || !info.isBonded()) { rejectedCommands++; return; }
+    uint32_t epoch = liveEpoch(info.getConnHandle(), false);
+    if (!epoch) return;
     std::string val = chr->getValue();
+    chr->setValue("");  // el token no se queda en el atributo
     if (val.empty() || val.size() > 1024) return;
     String s(val.c_str(), val.size());
     s.trim();
-    if (s.length()) enqueueBleCmd(s);
+    if (s.length()) enqueueBleCmd(epoch, s);
   }
 };
+
+// Comparacion en tiempo constante respecto al contenido.
+static bool tokenMatches(const char *given) {
+  static const char want[] = FARM_REMOTE_TOKEN;
+  const size_t n = sizeof(want) - 1;
+  if (!given) return false;
+  const size_t m = strlen(given);
+  uint8_t diff = m == n ? 0 : 1;
+  for (size_t i = 0; i < n; i++) diff |= (uint8_t)(want[i] ^ (i < m ? given[i] : 0));
+  return diff == 0;
+}
+#endif
 
 static void fail(JsonDocument &reply, const char *msg) {
   reply["ok"] = false;
@@ -881,7 +1038,7 @@ static const uint32_t kPeerSettleMs = 7000;
 
 static bool sendsInput(const String &op) {
   static const char *const ops[] = {"key", "name", "keys", "press", "text", "press_for", "flick",
-                                    "mouse", "glide", "tap", "click", "down", "consumer", "eject"};
+                                    "mouse", "glide", "tap", "drag", "click", "down", "consumer", "eject"};
   for (const char *o : ops)
     if (op == o) return true;
   return false;
@@ -926,7 +1083,7 @@ static OrderSlot *addOrder(uint64_t order, uint32_t fp) {
 // Lo que distingue un toque de otro: el mismo numero con otra orden es un error del host.
 static uint32_t orderFingerprint(JsonDocument &req, const String &op) {
   String key = op;
-  static const char *const fields[] = {"peer", "pin", "dx", "dy", "holdMs", "button"};
+  static const char *const fields[] = {"peer", "pin", "dx", "dy", "holdMs", "button", "fromDx", "fromDy"};
   for (const char *f : fields) {
     key += '|';
     key += req[f].as<String>();
@@ -940,7 +1097,7 @@ static uint32_t orderFingerprint(JsonDocument &req, const String &op) {
 static bool answerOrder(JsonDocument &req, JsonDocument &reply, const String &op, uint64_t order) {
   reply["order"] = order;
   reply["boot"] = bootId;
-  if (op != "tap" && op != "click" && op != "flick") {
+  if (op != "tap" && op != "click" && op != "flick" && op != "drag") {
     reply["ok"] = false;
     reply["error"] = "op takes no order";
     return true;
@@ -983,7 +1140,7 @@ static bool answerOrder(JsonDocument &req, JsonDocument &reply, const String &op
     addOrder(order, fp)->state = ORDER_DONE;
     refuse = "order unknown";
     reply["unknown"] = true;
-  } else if (String(req["peer"] | "").length() == 0 && countConnected() > 1) {
+  } else if (activeSink != SINK_BLE && String(req["peer"] | "").length() == 0 && countConnected() > 1) {
     refuse = "peer required";
   }
   if (!refuse) return false;
@@ -998,15 +1155,24 @@ static void claimOrder(PeerJob &j, JsonDocument &req, const String &op) {
   if (j.order) addOrder(j.order, orderFingerprint(req, op));
 }
 
+// id de la orden en curso, serializado: conserva 0, negativos y cadenas.
+static String currentReqId;
+
+static void putReqId(JsonDocument &doc, const String &id) {
+  if (id.length()) doc["id"] = serialized(id);
+}
+
 // Arranca un job si el slot esta libre; false si el peer ya tiene uno en curso.
-static bool startJob(uint8_t slot, PeerJobType type, uint64_t reqId, ReplySink sink) {
+static bool startJob(uint8_t slot, PeerJobType type, ReplySink sink) {
   LinkState &p = peers[slot];
   if (p.job.type != JOB_NONE) return false;  // peer ocupado
   p.job = PeerJob();
   p.job.type = type;
-  p.job.reqId = reqId;
+  p.job.reqId = currentReqId;
   p.job.sink = sink;
+  p.job.sinkSession = replySession;
   p.job.slot = slot;
+  p.job.gen = p.generation;
   return true;
 }
 
@@ -1015,15 +1181,17 @@ static void busy(JsonDocument &reply) {
   reply["error"] = "peer busy";
 }
 
-// Emite el reply de un job en su sink de origen (recordando el handle BLE del peer).
-static void emitOn(ReplySink sink, uint8_t slot, JsonDocument &doc) {
+// Emite el reply de un job en su sink de origen. Por BLE el job es siempre del que lo pidio.
+static void emitOn(const PeerJob &j, JsonDocument &doc) {
   ReplySink prevSink = activeSink;
-  uint16_t prevHandle = lastBleWriterHandle;
-  activeSink = sink;
-  if (sink == SINK_BLE) lastBleWriterHandle = peers[slot].connHandle;
+  uint32_t prevEpoch = replyEpoch, prevSession = replySession;
+  activeSink = j.sink;
+  replyEpoch = peers[j.slot].epoch;
+  replySession = j.sinkSession;
   emit(doc);
   activeSink = prevSink;
-  lastBleWriterHandle = prevHandle;
+  replyEpoch = prevEpoch;
+  replySession = prevSession;
 }
 
 // Un paso DDA de glide/flick; devuelve true si aun quedan pasos pendientes.
@@ -1049,9 +1217,24 @@ static bool glideStep(uint8_t slot, PeerJob &j) {
   return j.stepsDone < j.totalSteps;
 }
 
+static void planGlide(PeerJob &j, int dx, int dy) {
+  j.dx = dx; j.dy = dy;
+  const float dist = sqrtf((float)dx * (float)dx + (float)dy * (float)dy);
+  j.totalSteps = (uint16_t)ceilf(dist / (float)j.step);
+  j.stepsDone = 0;
+  j.ax = 0; j.ay = 0;
+  j.stalled = false;
+}
+
+// Un intervalo de conexion en ms, redondeado hacia arriba (15 ms si aun no se conoce).
+static uint32_t intervalMs(const LinkState &p) {
+  return p.connIntervalUnits ? ((uint32_t)p.connIntervalUnits * 5 + 3) / 4 : 15;
+}
+
 // Finaliza el job emitiendo el reply correlacionado (mismos campos que el handler sincrono).
 static void finishJob(PeerJob &j, bool ok, const char *error) {
   LinkState &p = peers[j.slot];
+  if (!ok && p.connected && !linkAlive(p.connHandle, p.epoch)) error = "peer dropped";
   JsonDocument doc;
   doc["ok"] = ok;
   if (error) doc["error"] = error;
@@ -1064,7 +1247,7 @@ static void finishJob(PeerJob &j, bool ok, const char *error) {
       doc["n"] = j.typed;
       if (j.skipped.length()) {
         doc["skipped"] = j.skipped;
-        doc["error"] = "non-ASCII chars skipped; map on host";
+        if (!error) doc["error"] = "non-ASCII chars skipped; map on host";
       }
       break;
     case JOB_GLIDE:
@@ -1083,6 +1266,12 @@ static void finishJob(PeerJob &j, bool ok, const char *error) {
       doc["steps"] = (int)j.totalSteps;
       doc["touched"] = j.touched;
       break;
+    case JOB_DRAG:
+      doc["dx"] = j.dragDx; doc["dy"] = j.dragDy;
+      doc["steps"] = (int)j.totalSteps;
+      doc["dwellMs"] = j.dwellMs;
+      doc["touched"] = j.touched;
+      break;
     default:
       break;
   }
@@ -1096,11 +1285,19 @@ static void finishJob(PeerJob &j, bool ok, const char *error) {
     doc["boot"] = bootId;
     doc["touched"] = j.touched;
   }
-  if (j.reqId != 0) doc["id"] = j.reqId;
-  emitOn(j.sink, j.slot, doc);
+  putReqId(doc, j.reqId);
+  emitOn(j, doc);
   j.type = JOB_NONE;
   j.phase = 0;
+  j.order = 0;
+  j.reqId = "";
+  j.text = "";
+  j.skipped = "";
 }
+
+static constexpr uint32_t kTextBudgetMs = 4000;
+static constexpr int kTextHoldMs = 15;
+static constexpr int kTextGapMs = 15;
 
 // Avanza los jobs de los 3 peers en paralelo (1 paso por peer por iteracion, sin delay()).
 static void advanceJobs() {
@@ -1109,10 +1306,9 @@ static void advanceJobs() {
     LinkState &p = peers[slot];
     PeerJob &j = p.job;
     if (j.type == JOB_NONE) continue;
-    if (!p.connected) {  // peer caido: descarta; una orden numerada se contesta y queda anotada
-      if (j.order) finishJob(j, false, "peer dropped");
-      j.type = JOB_NONE;
-      j.phase = 0;
+    // Peer caido u otro telefono en el slot: se contesta siempre y el job muere aqui.
+    if (!p.connected || j.gen != p.generation || !linkAlive(p.connHandle, p.epoch)) {
+      finishJob(j, false, "peer dropped");
       continue;
     }
     if ((int32_t)(now - j.nextAt) < 0) continue;  // aun no toca
@@ -1126,55 +1322,50 @@ static void advanceJobs() {
         break;
       }
       case JOB_CLICK: {
-        p.mouseButtons = 0;
-        bool ok = mouseReport(slot, 0, 0, 0);
+        bool ok = mouseRelease(slot);
         j.okAcc = j.okAcc && ok;
         finishJob(j, j.okAcc, j.okAcc ? nullptr : "notify failed");
         break;
       }
       case JOB_CONSUMER:
       case JOB_EJECT: {
-        bool ok = consumerReport(slot, 0);
+        bool ok = consumerRelease(slot);
         j.okAcc = j.okAcc && ok;
         finishJob(j, j.okAcc, j.okAcc ? nullptr : "notify failed");
         break;
       }
       case JOB_TEXT: {
-        if (!j.budgetHit && (now - j.startAt) > 4000) j.budgetHit = true;
-        if (j.budgetHit) { finishJob(j, false, "text budget exceeded"); break; }
+        if (j.phase == 1) {  // tecla pulsada: se suelta siempre, el presupuesto espera
+          if (!keyboardRelease(slot)) { finishJob(j, false, "notify failed"); break; }
+          j.idx++;
+          j.typed++;
+          j.phase = 0;
+          j.nextAt = millis() + j.gapMs;
+          break;
+        }
+        // Fase 0, entre caracteres.
+        uint8_t usage = 0, mods = 0;
+        while (j.idx < j.text.length() && !asciiToUsage(j.text[j.idx], usage, mods)) {
+          j.skipped += j.text[j.idx];
+          j.idx++;
+        }
         if (j.idx >= j.text.length()) {
           bool ok = (j.skipped.length() == 0);
           finishJob(j, ok, nullptr);  // JOB_TEXT anade skipped/error si hubo chars no-ASCII
           break;
         }
-        char c = j.text[j.idx];
-        uint8_t usage, mods;
-        if (!asciiToUsage(c, usage, mods)) {
-          j.skipped += c;
-          j.idx++;
-          j.nextAt = now;  // reintento inmediato con el siguiente caracter
-          break;
-        }
-        if (j.phase == 0) {
-          bool ok = keyboardPress(slot, mods, &usage, 1);
-          if (!ok) { finishJob(j, false, "notify failed"); break; }
-          j.phase = 1;
-          uint16_t holdPerChar = (j.holdMs > 40) ? 40 : j.holdMs;
-          j.nextAt = now + holdPerChar;
-        } else if (j.phase == 1) {
-          if (!keyboardRelease(slot)) { finishJob(j, false, "notify failed"); break; }
-          j.phase = 2;
-          j.nextAt = now + j.gapMs;
-        } else {  // phase 2: caracter terminado, avanzar al siguiente
-          j.idx++;
-          j.typed++;
-          j.phase = 0;
-          j.nextAt = now;
-        }
+        if ((now - j.startAt) > kTextBudgetMs) { finishJob(j, false, "text budget exceeded"); break; }
+        if (!keyboardPress(slot, mods, &usage, 1)) { finishJob(j, false, "notify failed"); break; }
+        j.phase = 1;
+        j.nextAt = millis() + j.holdMs;
         break;
       }
       case JOB_GLIDE: {
         if (!glideStep(slot, j)) {
+          if (!j.okAcc && p.mouseButtons == 0 && p.subMouse) {  // un "buttons":0 pudo no salir
+            p.pending_release |= REL_MOUSE;
+            p.releaseRetryAt = now;
+          }
           finishJob(j, j.okAcc, j.okAcc ? nullptr : "notify failed");
         } else {
           j.nextAt = now + j.gapMs;
@@ -1195,25 +1386,28 @@ static void advanceJobs() {
           }
         }
         if (j.phase == 3) {
-          p.mouseButtons = 0;
           p.pressReleaseAt = 0;
-          bool ok = mouseReport(slot, 0, 0, 0);
+          bool ok = mouseRelease(slot);
           j.okAcc = j.okAcc && ok;
           finishJob(j, j.okAcc, j.okAcc ? nullptr : "notify failed");
         }
         break;
       }
-      case JOB_TAP: {
-        if (j.phase == 0) {  // esquina: un informe grande por vuelta
+      case JOB_TAP:
+      case JOB_DRAG: {
+        const bool drag = j.type == JOB_DRAG;
+        if (j.phase == 0) {  // esquina: un informe grande por intervalo de conexion
           if (j.pinLeft) {
             const int16_t c = -(int16_t)j.pinCounts;
             if (!mouseReport(slot, c, c, 0, 0)) {  // cola llena: se repite
               if (!j.stalled) { j.stalled = true; j.stalledSince = now; }
               if (now - j.stalledSince >= kGlideStallMs) finishJob(j, false, "notify failed");
+              else j.nextAt = now + intervalMs(p);
               break;
             }
             j.stalled = false;
             if (--j.pinLeft == 0) { j.phase = 1; j.nextAt = now + j.settleMs; }
+            else j.nextAt = now + intervalMs(p);
           } else {
             j.phase = 1;
           }
@@ -1224,7 +1418,7 @@ static void advanceJobs() {
             finishJob(j, false, "notify failed");  // no llego: no se pulsa
           } else {
             j.phase = 2;
-            j.nextAt = now + 15;
+            j.nextAt = now + ((drag && !j.totalSteps) ? 0 : 15);
           }
         } else if (j.phase == 2) {  // press
           p.mouseButtons = (uint8_t)(j.button & 0x07);
@@ -1234,11 +1428,22 @@ static void advanceJobs() {
             break;
           }
           j.touched = true;
-          j.phase = 3;
           j.nextAt = now + j.holdMs;
+          if (drag) {
+            planGlide(j, j.dragDx, j.dragDy);
+            j.phase = 4;
+          } else {
+            j.phase = 3;
+          }
+        } else if (j.phase == 4) {  // arrastre con el boton pulsado
+          if (j.totalSteps && glideStep(slot, j)) {
+            j.nextAt = now + j.gapMs;
+          } else {
+            j.phase = 3;  // pausa quieto antes de soltar: sin inercia
+            j.nextAt = now + (j.okAcc ? j.dwellMs : 0);
+          }
         } else {  // release
-          p.mouseButtons = 0;
-          bool ok = mouseReport(slot, 0, 0, 0);
+          bool ok = mouseRelease(slot) && j.okAcc;
           finishJob(j, ok, ok ? nullptr : "notify failed");
         }
         break;
@@ -1250,10 +1455,314 @@ static void advanceJobs() {
   }
 }
 
+// --- Consumidor de eventos BLE: solo en loop() ---
+
+// ConnParams (Apple R32 57.6): 15 ms fijos, 0 latencia, 6 s de supervision. Si el
+// telefono no lo acepta, hasta 3 reintentos con 15-30 ms.
+static constexpr uint16_t kConnItvl = 12;          // 15 ms
+static constexpr uint16_t kConnItvlFallback = 24;  // 30 ms
+static constexpr uint16_t kConnTimeout = 600;      // 6 s
+static constexpr uint8_t kConnParamsMaxTries = 1 + 3;
+static constexpr uint32_t kConnParamsWaitMs = 3000;
+static constexpr uint32_t kConnParamsRetryMs = 1000;
+
+static bool connParamsAccepted(const LinkState &p) {
+  const uint16_t maxItvl = p.connParamsTries <= 1 ? kConnItvl : kConnItvlFallback;
+  return p.connIntervalUnits >= kConnItvl && p.connIntervalUnits <= maxItvl &&
+         p.connLatency == 0 && p.connTimeoutUnits >= kConnTimeout;
+}
+
+static void connParamsSettle(LinkState &p, uint32_t now) {
+  if (connParamsAccepted(p) || p.connParamsTries >= kConnParamsMaxTries) {
+    p.connParamsState = CP_DONE;
+  } else {
+    p.connParamsState = CP_IDLE;
+    p.connParamsAt = now + kConnParamsRetryMs;
+  }
+}
+
+static void serviceConnParams(LinkState &p, uint32_t now) {
+  if (p.connParamsState == CP_DONE || (int32_t)(now - p.connParamsAt) < 0) return;
+  if (p.connParamsState == CP_WAITING) {  // sin evento: se mira lo que hay de verdad
+    struct ble_gap_conn_desc d;
+    if (ble_gap_conn_find(p.connHandle, &d) == 0) {
+      p.connIntervalUnits = d.conn_itvl;
+      p.connLatency = d.conn_latency;
+      p.connTimeoutUnits = d.supervision_timeout;
+    }
+    connParamsSettle(p, now);
+    return;
+  }
+  if (connParamsAccepted(p)) { p.connParamsState = CP_DONE; return; }
+  struct ble_gap_upd_params cp = {};
+  cp.itvl_min = kConnItvl;
+  cp.itvl_max = p.connParamsTries == 0 ? kConnItvl : kConnItvlFallback;
+  cp.latency = 0;
+  cp.supervision_timeout = kConnTimeout;
+  cp.min_ce_len = BLE_GAP_INITIAL_CONN_MIN_CE_LEN;
+  cp.max_ce_len = BLE_GAP_INITIAL_CONN_MAX_CE_LEN;
+  p.connParamsTries++;
+  // Directo a NimBLE: NimBLEServer::updateConnParams oculta el error.
+  if (ble_gap_update_params(p.connHandle, &cp) == 0) {
+    p.connParamsState = CP_WAITING;
+    p.connParamsAt = now + kConnParamsWaitMs;
+  } else {
+    connParamsSettle(p, now);
+  }
+}
+
+static void clearSlot(uint8_t slot) {
+  const uint32_t gen = peers[slot].generation + 1;
+  peers[slot] = LinkState();
+  peers[slot].generation = gen;
+}
+
+static void dropPeer(uint8_t slot) {
+  LinkState &p = peers[slot];
+  if (p.job.type != JOB_NONE) finishJob(p.job, false, "peer dropped");
+  clearSlot(slot);
+  if (activePeer == slot) activePeer = countConnected() ? firstConnectedIdx() : 0;
+}
+
+static void copyLink(LinkState &p, const BleEvt &ev) {
+  fmtAddrLower(NimBLEAddress(ev.ota), p.otaAddr);
+  fmtAddrLower(NimBLEAddress(ev.id), p.idAddr);
+  p.idResolved = p.idAddr[0] != 0;
+  p.encrypted = ev.encrypted;
+  p.bonded = ev.bonded;
+  p.connIntervalUnits = ev.interval;
+  p.connLatency = ev.latency;
+  p.connTimeoutUnits = ev.timeout;
+  if (ev.mtu) p.mtu = ev.mtu;
+}
+
+// Slot de esta conexion; lo crea si aun no existe. Un iPhone con bond puede cifrar y
+// restaurar sus suscripciones ANTES de que NimBLE entregue onConnect: el primer evento
+// que llegue crea el slot y los siguientes lo reutilizan sin borrarlo.
+static LinkState *adoptPeer(const BleEvt &ev) {
+  if (LinkState *known = peerByEpoch(ev.epoch)) return known;
+  if (LinkState *stale = peerByHandle(ev.handle)) dropPeer((uint8_t)(stale - peers));
+  uint8_t slot = kMaxPeers;
+  for (uint8_t i = 0; i < kMaxPeers; i++) if (!peers[i].connected) { slot = i; break; }
+  if (slot == kMaxPeers) return nullptr; // lleno: NUNCA pisa a otro peer
+  clearSlot(slot);
+  LinkState &p = peers[slot];
+  p.epoch = ev.epoch;
+  p.connHandle = ev.handle;
+  copyLink(p, ev);
+  p.connectedAt = ev.at;
+  p.connParamsAt = ev.at + 1500; // connParams diferidos (tras SMP/discovery)
+  p.connected = true;
+  return &p;
+}
+
+static void emitDisconnected(int reason, const char *addr) {
+  JsonDocument doc;
+  doc["event"] = "disconnected";
+  doc["reason"] = reason;
+  if (addr && addr[0]) doc["peer"] = addr;
+  emitEvent(doc);
+}
+
+static void applyBleEvt(const BleEvt &ev) {
+  LinkState *p = peerByEpoch(ev.epoch);
+  switch (ev.type) {
+    case EVT_CONNECT: {
+      p = adoptPeer(ev);
+      if (!p) { if (linkAlive(ev.handle, ev.epoch)) server->disconnect(ev.handle); return; }
+      uint8_t slot = (uint8_t)(p - peers);
+      // No secuestrar la sesion activa: solo cambiar el objetivo si el peer activo
+      // no esta conectado/suscrito (evita desviar teclas del 1er iPhone al conectar el 2o).
+      if (!readyFor(activePeer)) activePeer = slot;
+      advFails = 0;
+      eventFor(slot, "connected");
+      syncAdvertising(); // reanudar anuncio si quedan slots libres (multi-bond)
+      return;
+    }
+    case EVT_DISCONNECT: {
+      char addr[18] = {0};
+      if (p) {
+        strcpy(addr, peerName(*p));
+        dropPeer((uint8_t)(p - peers));
+      }
+      emitDisconnected(ev.reason, addr);
+      lastAdvCheck = millis();
+      syncAdvertising();
+      return;
+    }
+    case EVT_AUTH: {
+      p = adoptPeer(ev);
+      if (!p) return;
+      copyLink(*p, ev);
+      eventFor((uint8_t)(p - peers), ev.encrypted ? "authenticated" : "auth-failed");
+      return;
+    }
+    case EVT_IDENTITY: {
+      p = adoptPeer(ev);
+      if (!p) return;
+      fmtAddrLower(NimBLEAddress(ev.id), p->idAddr);
+      fmtAddrLower(NimBLEAddress(ev.ota), p->otaAddr);
+      p->idResolved = p->idAddr[0] != 0;
+      eventFor((uint8_t)(p - peers), "identity");
+      return;
+    }
+    case EVT_CONN_PARAMS: {
+      if (!p) return;
+      p->connIntervalUnits = ev.interval;
+      p->connLatency = ev.latency;
+      p->connTimeoutUnits = ev.timeout;
+      if (p->connParamsState == CP_WAITING) connParamsSettle(*p, millis());
+      return;
+    }
+    case EVT_MTU:
+      if (p) p->mtu = ev.value;
+      return;
+    case EVT_SUBSCRIBE: {
+      const bool on = ev.value != 0;
+      if (on) p = adoptPeer(ev);
+      if (!p) return;
+      const char *chrName = "other";
+      uint16_t rid = 0;
+      switch (ev.chr) {
+        case CHR_KEYBOARD: p->subKeyboard = on; chrName = "keyboard"; rid = RID_KEYBOARD; break;
+        case CHR_MOUSE: p->subMouse = on; chrName = "mouse"; rid = RID_MOUSE; break;
+        case CHR_CONSUMER: p->subConsumer = on; chrName = "consumer"; rid = RID_CONSUMER; break;
+        case CHR_KEEPALIVE: p->subKeepalive = on; chrName = "keepalive"; break;
+        case CHR_REMOTE_REP: p->subRemoteRep = on; chrName = "remote_rep"; break;
+      }
+      JsonDocument doc;
+      doc["event"] = on ? "subscribed" : "unsubscribed";
+      doc["peer"] = peerName(*p);
+      doc["handle"] = ev.handle;
+      doc["chr"] = chrName;
+      doc["rid"] = rid;
+      doc["subValue"] = ev.value;
+      emitEvent(doc);
+      return;
+    }
+    case EVT_LEDS: {
+      if (!p) return;
+      if (ev.value) p->leds = (uint8_t)(ev.value - 1);
+      JsonDocument doc;
+      doc["event"] = "leds";
+      doc["peer"] = peerName(*p);
+      doc["value"] = p->leds;
+      emitEvent(doc);
+      return;
+    }
+    case EVT_PAIRED: {
+      char addr[18];
+      fmtAddrLower(NimBLEAddress(ev.id), addr);
+      JsonDocument doc;
+      doc["event"] = "pair-window-closed";
+      doc["peer"] = addr;
+      emitEvent(doc);
+      return;
+    }
+  }
+}
+
+// Se perdio un evento critico: se tiran los slots muertos y se cortan los enlaces
+// vivos (su estado ya no es fiable) para que reconecten limpios.
+static void reconcileLinks() {
+  for (uint8_t i = 0; i < kMaxPeers; i++) {
+    if (!peers[i].connected) continue;
+    if (linkAlive(peers[i].connHandle, peers[i].epoch)) { server->disconnect(peers[i].connHandle); continue; }
+    char addr[18];
+    strcpy(addr, peerName(peers[i]));
+    dropPeer(i);
+    emitDisconnected(0, addr);
+  }
+  for (uint8_t i = 0; i < kLiveLinks; i++) {
+    portENTER_CRITICAL(&liveMux);
+    LiveLink l = liveLinks[i];
+    portEXIT_CRITICAL(&liveMux);
+    if (l.epoch && !peerByEpoch(l.epoch)) server->disconnect(l.handle);
+  }
+  syncAdvertising();
+}
+
+static void drainBleEvents() {
+  BleEvt ev;
+  for (UBaseType_t n = 0; n < kBleEvtCap && xQueueReceive(bleEvtQueue, &ev, 0) == pdTRUE; n++) applyBleEvt(ev);
+  if (bleEvtLost) { bleEvtLost = false; reconcileLinks(); }
+}
+
+// Rescata el "id" de primer nivel de una linea JSON rota, para que el host sepa que fallo.
+static void salvageId(const String &raw, JsonDocument &reply) {
+  const char *s = raw.c_str();
+  const size_t n = raw.length();
+  int depth = 0;
+  for (size_t i = 0; i < n; i++) {
+    const char c = s[i];
+    if (c == '{' || c == '[') { depth++; continue; }
+    if (c == '}' || c == ']') { depth--; continue; }
+    if (c != '"') continue;
+    const size_t start = i;
+    for (i++; i < n && s[i] != '"'; i++) if (s[i] == '\\') i++;
+    if (i >= n) return;
+    if (depth != 1 || i - start != 3 || strncmp(s + start, "\"id\"", 4) != 0) continue;
+    size_t k = i + 1;
+    while (k < n && isspace((unsigned char)s[k])) k++;
+    if (k >= n || s[k] != ':') continue;
+    k++;
+    while (k < n && isspace((unsigned char)s[k])) k++;
+    size_t e = k;
+    if (e < n && s[e] == '"') {
+      for (e++; e < n && s[e] != '"'; e++) if (s[e] == '\\') e++;
+      if (e >= n) return;
+      e++;
+    } else {
+      while (e < n && (isdigit((unsigned char)s[e]) || strchr("+-.eE", s[e]))) e++;
+      // Un numero cortado al final de la linea puede estar incompleto.
+      if (e == k || e >= n) return;
+    }
+    JsonDocument v;
+    if (deserializeJson(v, s + k, e - k) || v.isNull()) return;
+    reply["id"] = v.as<JsonVariantConst>();
+    return;
+  }
+}
+
+#ifdef FARM_ENABLE_REMOTE_CONTROL
+// true = la orden remota puede seguir. Vale "token" en cada orden o una vez con {"op":"auth"}.
+static bool remoteGate(JsonDocument &req, JsonDocument &reply, bool parsed) {
+  bool *authed = &tcpAuthed;
+  if (activeSink == SINK_BLE) {
+    LinkState *w = peerByEpoch(replyEpoch);
+    if (!w) return false;
+    authed = &w->remoteAuthed;
+  }
+  const bool hasToken = parsed && !req["token"].isNull();
+  const bool good = hasToken && tokenMatches(req["token"].as<const char *>());
+  if (locked || (hasToken && !good) || (!*authed && !good)) {
+    rejectedCommands++;
+    *authed = false;
+    fail(reply, "unauthorized");
+    emit(reply);
+    if (activeSink == SINK_TCP) closeTcpClient();
+    return false;
+  }
+  req.remove("token");
+  if (parsed && strcmp(req["op"] | "", "auth") == 0) {
+    *authed = true;
+    reply["ok"] = true;
+    emit(reply);
+    return false;
+  }
+  return true;
+}
+#endif
+
 static void handle(const String &raw) {
   JsonDocument req;
   JsonDocument reply;
   DeserializationError err = deserializeJson(req, raw);
+  if (err) salvageId(raw, reply);
+  else if (!req["id"].isNull()) reply["id"] = req["id"];
+#ifdef FARM_ENABLE_REMOTE_CONTROL
+  if (activeSink != SINK_SERIAL && !remoteGate(req, reply, !err)) return;
+#endif
   if (err) {
     if (raw == "status") { fillStatus(reply); emit(reply); return; }
     fail(reply, "bad json");
@@ -1261,9 +1770,9 @@ static void handle(const String &raw) {
     emit(reply);
     return;
   }
-  if (!req["id"].isNull()) reply["id"] = req["id"];
-  // Fase 3: id del request para correlacionar el reply async del job (0 = sin id).
-  const uint64_t replyId = req["id"].isNull() ? 0 : req["id"].as<uint64_t>();
+  // id del request para correlacionar el reply async del job.
+  currentReqId = "";
+  if (!req["id"].isNull()) serializeJson(req["id"], currentReqId);
   String op = req["op"] | "";
   if (op.length() == 0 && !req["name"].isNull()) op = "name";
   if (op.length() == 0 && !req["text"].isNull()) op = "text";
@@ -1275,7 +1784,19 @@ static void handle(const String &raw) {
   // Enrutado por peer: "peer":"aa:bb:..." fija el objetivo de esta orden (y lo deja selected).
   String peerArg = req["peer"] | "";
   peerArg.trim();
-  if (peerArg.length()) {
+  // forget y allow nombran un telefono que puede no estar conectado.
+  const bool routed = op != "forget" && op != "allow";
+#ifdef FARM_ENABLE_REMOTE_CONTROL
+  if (activeSink == SINK_BLE) {  // por BLE cada telefono solo se maneja a si mismo
+    LinkState *w = peerByEpoch(replyEpoch);
+    if (!w) return;
+    if (routed && peerArg.length() && peerByAddress(peerArg) != w) {
+      fail(reply, "own peer only"); emit(reply); return;
+    }
+    activePeer = (uint8_t)(w - peers);
+  } else
+#endif
+  if (routed && peerArg.length()) {
     LinkState *p = peerByAddress(peerArg);
     if (!p) { fail(reply, "peer not connected"); reply["peer"] = peerArg; emit(reply); return; }
     activePeer = (uint8_t)(p - peers);
@@ -1306,7 +1827,10 @@ static void handle(const String &raw) {
       prefs.begin("ireos", false);
       prefs.putBool("locked", locked);
       prefs.end();
+#ifdef FARM_ENABLE_REMOTE_CONTROL
+      for (uint8_t i = 0; i < kMaxPeers; i++) peers[i].remoteAuthed = false;
       startOrStopWifiRemote();
+#endif
     } else if (op == "pair_window") {
       uint32_t secs = req["seconds"] | 120;
       if (secs > 300) secs = 300;
@@ -1319,17 +1843,23 @@ static void handle(const String &raw) {
       prefs.putString("group", groupName);
       prefs.end();
     } else {
-      String target = req["peer"] | "";
-      target.toLowerCase();
+      String who = peerArg;
+      who.toLowerCase();
+      if (LinkState *c = who.length() ? peerByAddress(who) : nullptr) who = c->idAddr;
       bool found = false;
-      for (int i = NimBLEDevice::getNumBonds() - 1; i >= 0; i--) {
+      int rc = 0;
+      for (int i = NimBLEDevice::getNumBonds() - 1; i >= 0 && !found; i--) {
         NimBLEAddress addr = NimBLEDevice::getBondedAddress(i);
         char text[18];
         fmtAddrLower(addr, text);
-        if (target != text) continue;
-        found = NimBLEDevice::deleteBond(addr);
+        if (who != text) continue;
+        found = true;
+        rc = unpairBond(addr);
+        drainBleEvents();
+        syncAdvertising();
       }
       if (!found) { fail(reply, "bond not found"); emit(reply); return; }
+      if (rc != 0) { fail(reply, "unpair failed"); reply["rc"] = rc; emit(reply); return; }
     }
     reply["ok"] = true;
     fillStatus(reply);
@@ -1343,10 +1873,16 @@ static void handle(const String &raw) {
   }
   if (op == "unpair") {
     // Desconecta todos los peers y borra todos los bonds (limpieza limpia).
+    stopAdv();
     for (uint8_t i = 0; i < kMaxPeers; i++) {
       if (peers[i].connected) server->disconnect(peers[i].connHandle);
     }
-    bool ok = NimBLEDevice::deleteAllBonds();
+    bool ok = true;
+    for (int i = NimBLEDevice::getNumBonds() - 1; i >= 0; i--) {
+      if (unpairBond(NimBLEDevice::getBondedAddress(i)) != 0) ok = false;
+    }
+    drainBleEvents();
+    syncAdvertising();
     reply["ok"] = ok;
     reply["bonds"] = NimBLEDevice::getNumBonds();
     reply["next"] = "Forget 'Farm Keyboard' on the iPhone too, then pair again";
@@ -1354,6 +1890,16 @@ static void handle(const String &raw) {
     return;
   }
   if (op == "reboot") { reply["ok"] = true; emit(reply); delay(50); ESP.restart(); return; }
+#ifndef FARM_ENABLE_REMOTE_CONTROL
+  if (op == "wifi_status") {
+    reply["ok"] = true;
+    reply["enabled"] = false;
+    reply["connected"] = false;
+    emit(reply);
+    return;
+  }
+  if (op == "wifi_set") { fail(reply, "remote control disabled"); emit(reply); return; }
+#else
   if (op == "wifi_status") {
     reply["ok"] = true;
     reply["enabled"] = wifiRemoteEnabled;
@@ -1384,6 +1930,7 @@ static void handle(const String &raw) {
     emit(reply);
     return;
   }
+#endif
   if (op == "advertise") {
     if (countConnected() == 0) startAdv();
     syncAdvertising();
@@ -1400,19 +1947,33 @@ static void handle(const String &raw) {
     return;
   }
   if (op == "allow") {
-    String peer = req["peer"] | "";
-    peer.trim();
+    String peer = peerArg;
+    peer.toLowerCase();
+    uint8_t mac[6];
+    if (peer.length() && !parseMacStr(peer.c_str(), mac)) { fail(reply, "bad peer address"); emit(reply); return; }
+    // La lista blanca y el filtro solo se aplican con el anuncio parado.
+    stopAdv();
     if (peer.length() == 0) {
       NimBLEDevice::getAdvertising()->setScanFilter(false, false);
       reply["ok"] = true;
       reply["allow"] = "any";
     } else {
       NimBLEAddress addr(peer.c_str(), BLE_ADDR_PUBLIC);
-      NimBLEDevice::whiteListAdd(addr);
-      NimBLEDevice::getAdvertising()->setScanFilter(true, true);
-      reply["ok"] = true;
-      reply["allow"] = peer;
+      for (int i = NimBLEDevice::getNumBonds() - 1; i >= 0; i--) {  // conserva el tipo de direccion
+        NimBLEAddress b = NimBLEDevice::getBondedAddress(i);
+        char text[18];
+        fmtAddrLower(b, text);
+        if (peer == text) { addr = b; break; }
+      }
+      if (NimBLEDevice::whiteListAdd(addr)) {
+        NimBLEDevice::getAdvertising()->setScanFilter(true, true);
+        reply["ok"] = true;
+        reply["allow"] = peer;
+      } else {
+        fail(reply, "allow failed");
+      }
     }
+    syncAdvertising();
     emit(reply);
     return;
   }
@@ -1433,6 +1994,12 @@ static void handle(const String &raw) {
   // tgt = slot destino de esta orden (ya fijado por "peer" o el activo previo).
   const uint8_t tgt = activePeer;
 
+  // Ninguna entrada nueva se mezcla con un job en curso ni pisa un "soltar" pendiente.
+  if (sendsInput(op)) {
+    if (peers[tgt].job.type == JOB_NONE && releasable(peers[tgt])) retryReleases(tgt);
+    if (peers[tgt].job.type != JOB_NONE || releasable(peers[tgt])) { busy(reply); emit(reply); return; }
+  }
+
   int hold = req["holdMs"] | 40;
   if (hold < 8) hold = 8;
   if (hold > 2000) hold = 2000;
@@ -1446,7 +2013,7 @@ static void handle(const String &raw) {
       usage = nameToUsage(n);
       if (!usage) { fail(reply, "unknown name"); emit(reply); return; }
     }
-    if (!startJob(tgt, JOB_KEY, replyId, activeSink)) { busy(reply); emit(reply); return; }
+    if (!startJob(tgt, JOB_KEY, activeSink)) { busy(reply); emit(reply); return; }
     PeerJob &j = peers[tgt].job;
     j.usages[0] = usage;
     j.usageCount = usage ? 1 : 0;
@@ -1463,7 +2030,7 @@ static void handle(const String &raw) {
     size_t n = 0;
     for (JsonVariant v : req["usages"].as<JsonArray>()) { if (n < 6) usages[n++] = v.as<uint8_t>(); }
     uint8_t mods = req["mods"] | 0;
-    if (!startJob(tgt, JOB_KEY, replyId, activeSink)) { busy(reply); emit(reply); return; }
+    if (!startJob(tgt, JOB_KEY, activeSink)) { busy(reply); emit(reply); return; }
     PeerJob &j = peers[tgt].job;
     for (size_t i = 0; i < n && i < 6; i++) j.usages[i] = usages[i];
     j.usageCount = (uint8_t)n;
@@ -1489,30 +2056,34 @@ static void handle(const String &raw) {
     // Fase 3: job no bloqueante — advanceJobs() teclea caracter a caracter (press/hold/release/gap)
     // sin delay(), con presupuesto de 4000 ms y salto de no-ASCII igual que el handler sincrono.
     String text = req["text"] | "";
-    int gap = req["gapMs"] | 12;
-    if (!startJob(tgt, JOB_TEXT, replyId, activeSink)) { busy(reply); emit(reply); return; }
+    int gap = req["gapMs"] | kTextGapMs;
+    if (!startJob(tgt, JOB_TEXT, activeSink)) { busy(reply); emit(reply); return; }
     PeerJob &j = peers[tgt].job;
     j.text = text;
     j.gapMs = (uint8_t)constrain(gap, 0, 250);
-    j.holdMs = (uint16_t)hold;
+    j.holdMs = (uint16_t)constrain(req["holdMs"] | kTextHoldMs, 8, 40);
     j.startAt = millis();
     j.nextAt = millis();  // fase 0: empieza a teclear ya
     return;
   }
   if (op == "reset") {
+    PeerJob &j = peers[tgt].job;
+    const bool aborted = j.type != JOB_NONE;
+    if (aborted) finishJob(j, false, "aborted");
     peers[tgt].pressReleaseAt = 0;
-    peers[tgt].mouseButtons = 0;
     keyboardRelease(tgt);
-    mouseReport(tgt, 0, 0, 0);
-    consumerReport(tgt, 0);
+    mouseRelease(tgt);
+    consumerRelease(tgt);
     reply["ok"] = true;
+    if (aborted) reply["aborted"] = true;
+    if (peers[tgt].pending_release) reply["pendingRelease"] = peers[tgt].pending_release;
     emit(reply);
     return;
   }
   if (op == "eject") {
     // Consumer Control Eject (0x00B8): cleanly toggles iOS virtual keyboard.
     // Fase 3: job no bloqueante (0xB8 -> 40 ms -> 0).
-    if (!startJob(tgt, JOB_EJECT, replyId, activeSink)) { busy(reply); emit(reply); return; }
+    if (!startJob(tgt, JOB_EJECT, activeSink)) { busy(reply); emit(reply); return; }
     PeerJob &j = peers[tgt].job;
     bool ok = consumerReport(tgt, 0x00B8);
     j.okAcc = ok;
@@ -1522,9 +2093,11 @@ static void handle(const String &raw) {
   if (op == "press_for") {
     int button = req["button"] | 1;
     uint32_t ms = (uint32_t)constrain(req["ms"] | 1000, 1, 60000);
+    const uint8_t prev = peers[tgt].mouseButtons;
     peers[tgt].mouseButtons = (uint8_t)(button & 0x07);
     bool ok = mouseReport(tgt, 0, 0, 0);
-    peers[tgt].pressReleaseAt = millis() + ms;
+    if (!ok) peers[tgt].mouseButtons = prev;
+    if (ok || prev) peers[tgt].pressReleaseAt = millis() + ms;
     reply["ok"] = ok;
     if (!ok) reply["error"] = "notify failed";
     reply["ms"] = ms;
@@ -1538,7 +2111,7 @@ static void handle(const String &raw) {
     int dy = constrain(req["dy"] | 0, -32767, 32767);
     int step = constrain(req["step"] | 16, 4, 24);
     int gapMs = constrain(req["delayMs"] | 8, 4, 25);
-    if (!startJob(tgt, JOB_FLICK, replyId, activeSink)) { busy(reply); emit(reply); return; }
+    if (!startJob(tgt, JOB_FLICK, activeSink)) { busy(reply); emit(reply); return; }
     PeerJob &j = peers[tgt].job;
     j.dx = dx; j.dy = dy; j.step = (uint8_t)step; j.gapMs = (uint8_t)gapMs;
     float dist = sqrtf((float)dx * (float)dx + (float)dy * (float)dy);
@@ -1560,11 +2133,16 @@ static void handle(const String &raw) {
     int dx = req["dx"] | 0;
     int dy = req["dy"] | 0;
     int wheel = req["wheel"] | 0;
+    const uint8_t prev = peers[tgt].mouseButtons;
     if (!req["buttons"].isNull()) peers[tgt].mouseButtons = (uint8_t)(req["buttons"].as<int>() & 0x07);
     dx = constrain(dx, -32767, 32767);
     dy = constrain(dy, -32767, 32767);
     wheel = constrain(wheel, -127, 127);
     bool ok = mouseReport(tgt, (int16_t)dx, (int16_t)dy, (int8_t)wheel);
+    if (!ok && prev && peers[tgt].mouseButtons == 0 && peers[tgt].subMouse) {
+      peers[tgt].pending_release |= REL_MOUSE;
+      peers[tgt].releaseRetryAt = millis() + 15;
+    }
     reply["ok"] = ok;
     if (!ok) reply["error"] = "notify failed";
     reply["dx"] = dx;
@@ -1582,8 +2160,16 @@ static void handle(const String &raw) {
     int dy = constrain(req["dy"] | 0, -32767, 32767);
     int step = constrain(req["step"] | 16, 4, 24);
     int gapMs = constrain(req["delayMs"] | 9, 4, 25);
-    if (!req["buttons"].isNull()) peers[tgt].mouseButtons = (uint8_t)(req["buttons"].as<int>() & 0x07);
-    if (!startJob(tgt, JOB_GLIDE, replyId, activeSink)) { busy(reply); emit(reply); return; }
+    if (!startJob(tgt, JOB_GLIDE, activeSink)) { busy(reply); emit(reply); return; }
+    if (!req["buttons"].isNull()) {
+      const uint8_t prev = peers[tgt].mouseButtons;
+      peers[tgt].mouseButtons = (uint8_t)(req["buttons"].as<int>() & 0x07);
+      // Sin recorrido no sale ningun informe: el cambio de botones se envia aqui.
+      if (dx == 0 && dy == 0 && prev != peers[tgt].mouseButtons) {
+        if (peers[tgt].mouseButtons) mouseReport(tgt, 0, 0, 0);
+        else mouseRelease(tgt);
+      }
+    }
     PeerJob &j = peers[tgt].job;
     j.dx = dx; j.dy = dy; j.step = (uint8_t)step; j.gapMs = (uint8_t)gapMs;
     float dist = sqrtf((float)dx * (float)dx + (float)dy * (float)dy);
@@ -1596,31 +2182,41 @@ static void handle(const String &raw) {
     j.nextAt = millis();  // primer paso DDA inmediato
     return;
   }
-  if (op == "tap") {
-    // Toque completo en una orden. holdMs admite pulsacion larga (hasta 5 s).
+  if (op == "tap" || op == "drag") {
+    // Toque o arrastre completo en una orden. holdMs admite pulsacion larga (hasta 5 s).
+    const bool drag = op == "drag";
     const int dx = constrain(req["dx"] | 0, -32767, 32767);
     const int dy = constrain(req["dy"] | 0, -32767, 32767);
     const int step = constrain(req["step"] | 16, 4, 24);
-    if (!startJob(tgt, JOB_TAP, replyId, activeSink)) { busy(reply); emit(reply); return; }
+    if (!startJob(tgt, drag ? JOB_DRAG : JOB_TAP, activeSink)) { busy(reply); emit(reply); return; }
     PeerJob &j = peers[tgt].job;
     claimOrder(j, req, op);
     j.button = 1;
-    j.dx = dx; j.dy = dy; j.step = (uint8_t)step;
-    j.gapMs = (uint8_t)constrain(req["delayMs"] | 9, 4, 25);
+    j.step = (uint8_t)step;
     j.holdMs = (uint16_t)constrain(req["holdMs"] | 60, 60, 5000);
-    j.pinLeft = (uint8_t)constrain(req["pin"] | 0, 0, 16);
     j.pinCounts = (uint16_t)constrain(req["pinCounts"] | 4000, 1, 32767);
     j.settleMs = (uint16_t)constrain(req["settleMs"] | 45, 0, 500);
-    const float dist = sqrtf((float)dx * (float)dx + (float)dy * (float)dy);
-    j.totalSteps = (uint16_t)ceilf(dist / (float)step);
-    peers[tgt].mouseButtons = 0;  // se llega sin arrastrar
+    if (drag) {  // por defecto arranca donde esta el puntero
+      j.gapMs = (uint8_t)constrain(req["delayMs"] | 15, 8, 100);
+      j.pinLeft = (uint8_t)constrain(req["pin"] | 0, 0, 16);
+      j.dwellMs = (uint16_t)constrain(req["dwellMs"] | 120, 100, 150);
+      j.dragDx = dx; j.dragDy = dy;
+      planGlide(j, constrain(req["fromDx"] | 0, -32767, 32767), constrain(req["fromDy"] | 0, -32767, 32767));
+      if (!j.pinLeft && !j.totalSteps) j.phase = 2;
+    } else {
+      j.gapMs = (uint8_t)constrain(req["delayMs"] | 9, 4, 25);
+      j.pinLeft = (uint8_t)constrain(req["pin"] | 4, 0, 16);
+      planGlide(j, dx, dy);
+    }
+    peers[tgt].pressReleaseAt = 0;  // un press_for anterior no suelta a mitad
+    if (peers[tgt].mouseButtons) mouseRelease(tgt);  // se llega sin arrastrar
     j.nextAt = millis();
     return;
   }
   if (op == "click") {
     // Fase 3: job no bloqueante (press -> hold min 60 -> release).
     int button = req["button"] | 1;
-    if (!startJob(tgt, JOB_CLICK, replyId, activeSink)) { busy(reply); emit(reply); return; }
+    if (!startJob(tgt, JOB_CLICK, activeSink)) { busy(reply); emit(reply); return; }
     PeerJob &j = peers[tgt].job;
     j.button = (uint8_t)button;
     j.holdMs = (uint16_t)(hold < 60 ? 60 : hold);
@@ -1634,18 +2230,20 @@ static void handle(const String &raw) {
   }
   if (op == "down") {
     int button = req["button"] | 1;
+    const uint8_t prev = peers[tgt].mouseButtons;
     peers[tgt].mouseButtons = (uint8_t)(button & 0x07);
     bool ok = mouseReport(tgt, 0, 0, 0);
+    if (!ok) peers[tgt].mouseButtons = prev;
     reply["ok"] = ok;
     if (!ok) reply["error"] = "notify failed";
     emit(reply);
     return;
   }
-  if (op == "up") { peers[tgt].mouseButtons = 0; bool ok = mouseReport(tgt, 0, 0, 0); reply["ok"] = ok; if (!ok) reply["error"] = "notify failed"; emit(reply); return; }
+  if (op == "up") { peers[tgt].pressReleaseAt = 0; bool ok = mouseRelease(tgt); reply["ok"] = ok; if (!ok) reply["error"] = "notify failed"; emit(reply); return; }
   if (op == "consumer") {
     // Fase 3: job no bloqueante (usage -> hold -> 0).
     uint16_t usage = req["usage"] | 0;
-    if (!startJob(tgt, JOB_CONSUMER, replyId, activeSink)) { busy(reply); emit(reply); return; }
+    if (!startJob(tgt, JOB_CONSUMER, activeSink)) { busy(reply); emit(reply); return; }
     PeerJob &j = peers[tgt].job;
     j.consumerUsage = usage;
     j.holdMs = (uint16_t)hold;
@@ -1660,6 +2258,7 @@ static void handle(const String &raw) {
 
 void setup() {
   Serial.setRxBufferSize(2048); // antes de begin: evita perder bytes con 3 iPhones escribiendo
+  Serial.setTxBufferSize(4096); // antes de begin: un status largo no bloquea loop()
   Serial.begin(115200);
 #if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
   Serial.setTxTimeoutMs(0);
@@ -1678,8 +2277,12 @@ void setup() {
   // el store_status_cb apunte a nuestro contador desde el arranque.
   NimBLEDevice::setDeviceCallbacks(new DeviceCallbacks());
 
+  bleEvtQueue = xQueueCreate(kBleEvtCap, sizeof(BleEvt));
+  if (!bleEvtQueue) { delay(100); ESP.restart(); }
+
   NimBLEDevice::init(gBleName.c_str());
-  NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+  growMsysPool();
+  NimBLEDevice::setPower(9);  // dBm
   // Bond + Secure Connections, no MITM: NoInputNoOutput → Just Works. iOS bonds HID this way.
   NimBLEDevice::setSecurityAuth(true, false, true);
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
@@ -1691,10 +2294,12 @@ void setup() {
   ble_hs_cfg.reset_cb = onHostReset;
   ble_hs_cfg.sync_cb = onHostSync;
   ble_hs_cfg.store_read_cb = lockedStoreRead;
+  storeWriteBase = ble_hs_cfg.store_write_cb;
+  ble_hs_cfg.store_write_cb = pairStoreWrite;
 
   server = NimBLEDevice::createServer();
   server->setCallbacks(new ServerCallbacks(), false);
-  server->advertiseOnDisconnect(true);
+  server->advertiseOnDisconnect(false);  // lo reanuda loop(): no choca con forget/unpair
 
   hid = new NimBLEHIDDevice(server);
   inKeyboard = hid->getInputReport(RID_KEYBOARD);
@@ -1715,35 +2320,41 @@ void setup() {
   hid->startServices();
   hid->setBatteryLevel(100);
 
-  // IreOS Agent Remote Mode GATT Service (1 Hz keepalive + direct BLE JSON HID command/reply)
+  // IreOS Agent GATT Service (1 Hz keepalive; command/reply only with FARM_ENABLE_REMOTE_CONTROL)
   NimBLEService *kaSvc = server->createService(kKeepaliveSvcUuid);
   keepaliveChr = kaSvc->createCharacteristic(
       kKeepaliveChrUuid,
       NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
   keepaliveChr->setCallbacks(&reportCb);
-  keepaliveChr->setValue("{\"tick\":0,\"up\":0,\"hid\":0,\"fw\":\"3.4.2\"}");
+  keepaliveChr->setValue("{\"tick\":0,\"up\":0,\"hid\":0,\"fw\":\"" FARM_FW_VERSION "\"}");
 
+#ifdef FARM_ENABLE_REMOTE_CONTROL
   static RemoteCmdCallbacks remoteCmdCb;
   remoteCmdChr = kaSvc->createCharacteristic(
       kRemoteCmdChrUuid,
-      NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+      NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC);
   remoteCmdChr->setCallbacks(&remoteCmdCb);
 
   remoteRepChr = kaSvc->createCharacteristic(
       kRemoteRepChrUuid,
-      NIMBLE_PROPERTY::NOTIFY);
+      NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::READ_ENC);
   remoteRepChr->setCallbacks(&reportCb);
+#endif
   kaSvc->start();
 
-  // Load persisted Remote Wi-Fi TCP bridge settings (Wi-Fi stays OFF unless enabled)
+  // Load persisted settings (Wi-Fi stays OFF unless remote control is built in and enabled)
   prefs.begin("ireos", true);
   locked = prefs.getBool("locked", true);
   groupName = prefs.getString("group", "");
+#ifdef FARM_ENABLE_REMOTE_CONTROL
   wifiRemoteEnabled = prefs.getBool("wifi_on", false);
   wifiSsid = prefs.getString("wifi_ssid", WIFI_SSID);
   wifiPass = prefs.getString("wifi_pass", WIFI_PASSWORD);
+#endif
   prefs.end();
+#ifdef FARM_ENABLE_REMOTE_CONTROL
   startOrStopWifiRemote();
+#endif
 
   NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
   // Keep Flags (3B) + Appearance (4B) + HID UUID 0x1812 (4B) + Complete Local Name
@@ -1775,19 +2386,26 @@ void setup() {
   emit(boot);
 }
 
+// Tope por vuelta: una rafaga de ordenes no retrasa los jobs ni los eventos BLE.
+static constexpr uint8_t kMaxCmdsPerTick = 4;
+
 void loop() {
 #if defined(ESP32)
   feedLoopWDT();
 #endif
+  drainBleEvents();
   // Fase 3: avanza los jobs HID de los 3 peers en paralelo (1 paso por peer, sin delay()).
   advanceJobs();
-  while (Serial.available()) {
+  uint8_t handled = 0;
+  while (handled < kMaxCmdsPerTick && Serial.available()) {
     char c = (char)Serial.read();
     if (c == '\n') {
       line.trim();
       if (line.length()) {
         activeSink = SINK_SERIAL;
+        drainBleEvents();
         handle(line);
+        handled++;
       }
       line = "";
     } else if (c != '\r') {
@@ -1795,33 +2413,48 @@ void loop() {
       if (line.length() > 1024) line = "";
     }
   }
+#ifdef FARM_ENABLE_REMOTE_CONTROL
   // Drain direct BLE GATT commands sent from iPhone IreOS Agent (Remote Mode)
   String bleCmd;
-  while (dequeueBleCmd(bleCmd)) {
+  uint32_t epoch;
+  for (uint8_t n = 0; n < kMaxCmdsPerTick && dequeueBleCmd(epoch, bleCmd); n++) {
+    drainBleEvents();
+    if (!peerByEpoch(epoch)) continue;  // quien la envio ya no esta
+    const uint8_t usbPeer = activePeer;
     activeSink = SINK_BLE;
+    replyEpoch = epoch;
     handle(bleCmd);
     activeSink = SINK_SERIAL;
+    replyEpoch = 0;
+    activePeer = usbPeer;
   }
   // Optional Remote Wi-Fi TCP JSON-lines bridge (:7300)
   if (wifiRemoteEnabled && !locked) {
     if (WiFi.status() == WL_CONNECTED) {
+      if (tcpClient && !tcpAuthed && millis() - tcpAcceptedAt > 10000) closeTcpClient();
       if (!tcpClient || !tcpClient.connected()) {
         WiFiClient incoming = tcpServer.available();
         if (incoming) {
-          if (tcpClient) tcpClient.stop();
+          closeTcpClient();
           tcpClient = incoming;
           tcpClient.setNoDelay(true);
-          tcpLine = "";
+          tcpAcceptedAt = millis();
         }
       }
-      while (tcpClient && tcpClient.connected() && tcpClient.available()) {
+      uint8_t n = 0;
+      while (n < kMaxCmdsPerTick && tcpClient && tcpClient.connected() && tcpClient.available()) {
         char c = (char)tcpClient.read();
         if (c == '\n') {
           tcpLine.trim();
           if (tcpLine.length()) {
+            String cmd = tcpLine;
+            tcpLine = "";
             activeSink = SINK_TCP;
-            handle(tcpLine);
+            replySession = tcpSession;
+            drainBleEvents();
+            handle(cmd);
             activeSink = SINK_SERIAL;
+            n++;
           }
           tcpLine = "";
         } else if (c != '\r') {
@@ -1834,19 +2467,20 @@ void loop() {
       WiFi.reconnect();
     }
   }
-  // Vaciar la cola de eventos Core0 -> Core1 (ningun callback toca Serial).
-  String evt;
-  while (dequeueEvent(evt)) {
-    Serial.println(evt);
-  }
+#endif
+  drainBleEvents();
   if (pairWindowOpen && (int32_t)(millis() - pairWindowUntil) >= 0) pairWindowOpen = false;
   // Watchdogs por peer: auto-release de press_for + recovery de peers colgados + connParams diferidos.
   for (uint8_t i = 0; i < kMaxPeers; i++) {
     if (!peers[i].connected) continue;
     if (peers[i].pressReleaseAt != 0 && (int32_t)(millis() - peers[i].pressReleaseAt) >= 0) {
       peers[i].pressReleaseAt = 0;
-      peers[i].mouseButtons = 0;
-      mouseReport(i, 0, 0, 0);
+      mouseRelease(i, 0);
+    }
+    if (peers[i].pending_release && peers[i].job.type == JOB_NONE &&
+        (int32_t)(millis() - peers[i].releaseRetryAt) >= 0) {
+      peers[i].releaseRetryAt = millis() + intervalMs(peers[i]);
+      retryReleases(i);
     }
     if (!pairingAllowed() && !(peers[i].encrypted && peers[i].bonded) &&
         (millis() - peers[i].connectedAt) > kStrangerGraceMs) {
@@ -1862,22 +2496,24 @@ void loop() {
       eventFor(i, "recover-unstick");
       server->disconnect(peers[i].connHandle);
     }
-    // ConnParams diferidos (tras SMP/discovery): 15-30 ms, 0 latencia, 4 s supervision.
-    if (!peers[i].connParamsSent && (int32_t)(millis() - peers[i].connParamsAt) >= 0) {
-      peers[i].connParamsSent = true;
-      server->updateConnParams(peers[i].connHandle, 12, 24, 0, 400);
-    }
+    // ConnParams diferidos (tras SMP/discovery).
+    serviceConnParams(peers[i], millis());
   }
   // 1 Hz BLE Keepalive notify por peer suscrito (supervivencia en background).
   if (keepaliveChr && (millis() - lastHeartbeatMs) >= 1000) {
     lastHeartbeatMs = millis();
     heartbeatTick++;
     char hb[96];
+#ifdef FARM_ENABLE_REMOTE_CONTROL
+    const int remote = locked ? 0 : 1;
+#else
+    const int remote = 0;
+#endif
     for (uint8_t i = 0; i < kMaxPeers; i++) {
       if (!peers[i].connected || !peers[i].subKeepalive) continue;
-      snprintf(hb, sizeof(hb), "{\"tick\":%lu,\"up\":%lu,\"hid\":%d,\"remote\":1,\"fw\":\"3.4.2\"}",
+      snprintf(hb, sizeof(hb), "{\"tick\":%lu,\"up\":%lu,\"hid\":%d,\"remote\":%d,\"fw\":\"" FARM_FW_VERSION "\"}",
                (unsigned long)heartbeatTick, (unsigned long)millis(),
-               (peers[i].subKeyboard || peers[i].subMouse) ? 1 : 0);
+               (peers[i].subKeyboard || peers[i].subMouse) ? 1 : 0, remote);
       keepaliveChr->setValue((uint8_t *)hb, strlen(hb));
       keepaliveChr->notify(peers[i].connHandle);
     }
