@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// USB HID 1.11 report map. Three top-level collections so
+// USB HID 1.11 report map for the falcon dongle. Three top-level collections so
 // iOS binds a keyboard, a pointer (AssistiveTouch), and consumer keys.
 #pragma once
 #include <stdint.h>
@@ -11,7 +10,7 @@ static const uint8_t RID_CONSUMER = 3;
 // Keyboard input: mods(1) reserved(1) keys(6). Output: LEDs (5 bits + pad).
 // Mouse input: buttons(1) x(int16) y(int16) wheel(int8).
 // Consumer input: one 16-bit usage.
-static const uint8_t HID_REPORT_MAP[] = {
+static const uint8_t FALCON_REPORT_MAP[] = {
     // Keyboard, Report ID 1
     0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, RID_KEYBOARD,
     0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
