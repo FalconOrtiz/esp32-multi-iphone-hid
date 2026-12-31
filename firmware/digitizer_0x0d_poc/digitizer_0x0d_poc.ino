@@ -1834,9 +1834,9 @@ static void setupIdentity(const ble_addr_t &factory) {
 }
 
 void setup() {
-  Serial.setRxBufferSize(2048);
+  Serial.setRxBufferSize(4096);
   Serial.setTxBufferSize(4096);  // before begin: a long status must not block loop()
-  Serial.begin(115200);
+  Serial.begin(921600);
 #if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
   Serial.setTxTimeoutMs(0);
 #endif
