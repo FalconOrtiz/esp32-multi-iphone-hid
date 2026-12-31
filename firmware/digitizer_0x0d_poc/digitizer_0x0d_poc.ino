@@ -167,6 +167,11 @@ struct LinkState {
   uint8_t mtuTries = 0;
   uint32_t notifyOk = 0;
   uint32_t notifyFail = 0;
+  uint32_t txDrops = 0;  // input reports given up on
+  uint8_t connParamsBusy = 0;
+  uint8_t osProfile = 0;  // OsProfile in effect, 0 until resolved
+  uint8_t osProbe = 0;
+  bool osPinned = false;
   PeerJob job;
 };
 
@@ -175,11 +180,17 @@ static constexpr uint8_t kMaxPeers = 3;
 static LinkState peers[kMaxPeers];
 static uint8_t activePeer = 0;
 
+#ifndef FARM_EXPECTED_PEERS
+#define FARM_EXPECTED_PEERS 2
+#endif
+static_assert(FARM_EXPECTED_PEERS >= 1 && FARM_EXPECTED_PEERS <= kMaxPeers, "FARM_EXPECTED_PEERS: 1..3");
+static uint8_t expected_peers = FARM_EXPECTED_PEERS;
+
 static volatile uint32_t storeOverflows = 0;
 
 enum BleEvtType : uint8_t {
   EVT_CONNECT, EVT_DISCONNECT, EVT_AUTH, EVT_IDENTITY, EVT_CONN_PARAMS, EVT_MTU,
-  EVT_SUBSCRIBE, EVT_LEDS, EVT_PAIRED
+  EVT_SUBSCRIBE, EVT_LEDS, EVT_PAIRED, EVT_OS_PROBE
 };
 enum ChrId : uint8_t { CHR_OTHER, CHR_TOUCH, CHR_KEYBOARD, CHR_CONSUMER };
 
@@ -347,18 +358,46 @@ static void eventFor(uint8_t slot, const char *name) {
   emit(doc);
 }
 
-// Fast advertising with no peers, moderate with some, off when full.
+static constexpr uint32_t kAdvBoostMs = 10000;  // fast advertising after a peer drops
+static constexpr uint32_t kAdvRetryMs = 200;
+static bool advBoost = false;
+static uint32_t advBoostUntil = 0;
+static bool advFast = true;  // setup() starts fast
+static bool advRetry = false;
+static uint32_t advRetryAt = 0;
+
+static void boostAdvertising() {
+  advBoost = true;
+  advBoostUntil = millis() + kAdvBoostMs;
+}
+
+// Off once expected_peers are connected and pairing is closed; never above kMaxPeers.
+// Fast with no peers, while pairing or after a drop; moderate otherwise.
 static void syncAdvertising() {
   NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
   if (!adv) return;
-  uint8_t n = countConnected();
-  if (n >= kMaxPeers) {
+  const uint32_t now = millis();
+  const uint8_t n = countConnected();
+  const bool pairing = pairingAllowed();
+  advRetry = false;
+  if (advBoost && (int32_t)(now - advBoostUntil) >= 0) advBoost = false;
+  if (n >= kMaxPeers || (n >= expected_peers && !pairing)) {
     if (adv->isAdvertising()) adv->stop();
+    advBoost = false;
     return;
   }
-  if (n == 0) { adv->setMinInterval(0x20); adv->setMaxInterval(0x40); }
+  const bool fast = n == 0 || pairing || advBoost;
+  if (adv->isAdvertising()) {
+    if (fast == advFast) return;
+    adv->stop();  // intervals only apply on start
+  }
+  if (fast) { adv->setMinInterval(0x20); adv->setMaxInterval(0x40); }
   else { adv->setMinInterval(0xA0); adv->setMaxInterval(0x140); }
-  if (!adv->isAdvertising()) adv->start();
+  advFast = fast;
+  if (!adv->start()) {
+    advRetry = true;
+    advRetryAt = now + kAdvRetryMs;
+  }
 }
 
 // ble_gap_unpair returns EBUSY for a bond with IRK while advertising.
@@ -824,6 +863,7 @@ static void fillStatus(JsonDocument &doc) {
     pe["pendingRelease"] = p.pending_release;
     pe["notifyOk"] = p.notifyOk;
     pe["notifyFail"] = p.notifyFail;
+    pe["txDrops"] = p.txDrops;
     pe["active"] = i == activePeer;
   }
   doc["bonds"] = NimBLEDevice::getNumBonds();
@@ -870,6 +910,7 @@ static PeerJob &startJob(uint8_t slot, PeerJobType type) {
 static void finishJob(PeerJob &j, bool ok, const char *error) {
   LinkState &p = peers[j.slot];
   if (!ok && p.connected && !linkAlive(p.connHandle, p.epoch)) error = "peer dropped";
+  if (!ok && error && !strcmp(error, "notify failed")) p.txDrops++;
   JsonDocument doc;
   doc["ok"] = ok;
   if (error) doc["error"] = error;
@@ -1052,22 +1093,93 @@ static bool resetPeer(uint8_t slot) {
 
 // --- BLE event consumer: loop() only ---
 
-// Apple R32: fixed 15 ms, no latency, 6 s supervision; up to 3 retries at 15-30 ms.
-static constexpr uint16_t kConnItvl = 12;
-static constexpr uint16_t kConnItvlFallback = 24;
-static constexpr uint16_t kConnTimeout = 600;
-static constexpr uint8_t kConnParamsMaxTries = 1 + 3;
-static constexpr uint32_t kConnParamsWaitMs = 3000;
-static constexpr uint32_t kConnParamsRetryMs = 1000;
+// --- OS profile: 0 auto (ANCS probe), 1 iOS, 2 Android ---
+enum OsProfile : uint8_t { OS_AUTO = 0, OS_IOS = 1, OS_ANDROID = 2 };
+enum OsProbe : uint8_t { PROBE_IDLE = 0, PROBE_WAIT, PROBE_DONE };
+#ifndef FARM_CONN_OS
+#define FARM_CONN_OS 0
+#endif
+static_assert(FARM_CONN_OS >= 0 && FARM_CONN_OS <= 2, "FARM_CONN_OS: 0 auto, 1 iOS, 2 Android");
+static uint8_t defaultOs = FARM_CONN_OS;
+static constexpr uint32_t kOsProbeGraceMs = 3000;
+static constexpr uint32_t kOsProbeWaitMs = 1000;
 
-static bool connParamsAccepted(const LinkState &p) {
-  const uint16_t maxItvl = p.connParamsTries <= 1 ? kConnItvl : kConnItvlFallback;
-  return p.connIntervalUnits >= kConnItvl && p.connIntervalUnits <= maxItvl &&
-         p.connLatency == 0 && p.connTimeoutUnits >= kConnTimeout;
+// ANCS 7905F431-B5CE-4E99-A40F-4B1E122D00D0, little endian.
+static const uint8_t kAncsUuid[16] = {0xD0, 0x00, 0x2D, 0x12, 0x1E, 0x4B, 0x0F, 0xA4,
+                                      0x99, 0x4E, 0xCE, 0xB5, 0x31, 0xF4, 0x05, 0x79};
+
+// NimBLE host task. One event per probe: a match ends the discovery.
+static int onAncsProbe(uint16_t handle, const struct ble_gatt_error *error,
+                       const struct ble_gatt_svc *service, void *arg) {
+  BleEvt ev = {};
+  ev.type = EVT_OS_PROBE;
+  ev.handle = handle;
+  ev.epoch = (uint32_t)(uintptr_t)arg;
+  ev.value = OS_AUTO;
+  int rc = 0;
+  if (error->status == 0) {
+    if (!service) return 0;
+    ev.value = OS_IOS;
+    rc = BLE_HS_EDONE;
+  } else if (error->status == BLE_HS_EDONE) {
+    ev.value = OS_ANDROID;
+  }
+  postBleEvt(ev, false);
+  return rc;
+}
+
+// True once the profile is known. Anything inconclusive falls back to iOS.
+static bool resolveOs(LinkState &p, uint32_t now) {
+  if (p.osProfile != OS_AUTO) return true;
+  if (!p.osPinned && defaultOs != OS_AUTO) { p.osProfile = defaultOs; return true; }
+  if (p.osProbe == PROBE_IDLE) {
+    if (p.encrypted) {
+      static ble_uuid128_t ancs;
+      ancs.u.type = BLE_UUID_TYPE_128;
+      memcpy(ancs.value, kAncsUuid, sizeof(kAncsUuid));
+      if (ble_gattc_disc_svc_by_uuid(p.connHandle, &ancs.u, onAncsProbe, (void *)(uintptr_t)p.epoch) == 0) {
+        p.osProbe = PROBE_WAIT;
+        p.connParamsAt = now + kOsProbeWaitMs;
+        return false;
+      }
+    } else if (now - p.connectedAt < kOsProbeGraceMs) {
+      p.connParamsAt = now + 200;
+      return false;
+    }
+  }
+  p.osProbe = PROBE_DONE;
+  p.osProfile = OS_IOS;
+  return true;
+}
+
+// --- Interval ladder in 1.25 ms units. One entry per attempt, so retries are bounded. ---
+struct ConnRung { uint8_t lo; uint8_t hi; };
+static const ConnRung kIosLadder[] = {{9, 9}, {12, 12}, {12, 24}};     // 11.25 -> 15 -> 15-30 ms
+static const ConnRung kAndroidLadder[] = {{6, 12}, {6, 12}, {6, 12}};  // 7.5-15 ms
+static constexpr uint16_t kConnTimeout = 600;
+static constexpr uint8_t kConnParamsMaxBusy = 3;
+static constexpr uint32_t kConnParamsWaitMs = 1500;
+static constexpr uint32_t kConnParamsRetryMs = 300;
+
+static const struct ConnRung *connLadder(const LinkState &p, uint8_t &n) {
+  if (p.osProfile == OS_ANDROID) {
+    n = sizeof(kAndroidLadder) / sizeof(kAndroidLadder[0]);
+    return kAndroidLadder;
+  }
+  n = sizeof(kIosLadder) / sizeof(kIosLadder[0]);
+  return kIosLadder;
+}
+
+// The central owns the supervision timeout, so it is not a condition.
+static bool connParamsAccepted(const LinkState &p, const struct ConnRung &r) {
+  return p.connIntervalUnits != 0 && p.connIntervalUnits <= r.hi && p.connLatency == 0;
 }
 
 static void connParamsSettle(LinkState &p, uint32_t now) {
-  if (connParamsAccepted(p) || p.connParamsTries >= kConnParamsMaxTries) {
+  uint8_t n = 0;
+  const ConnRung *ladder = connLadder(p, n);
+  const uint8_t t = p.connParamsTries;
+  if (t >= n || (t > 0 && connParamsAccepted(p, ladder[t - 1])) || connParamsAccepted(p, ladder[t])) {
     p.connParamsState = CP_DONE;
   } else {
     p.connParamsState = CP_IDLE;
@@ -1076,32 +1188,86 @@ static void connParamsSettle(LinkState &p, uint32_t now) {
 }
 
 static void serviceConnParams(LinkState &p, uint32_t now) {
-  if (p.connParamsState == CP_DONE || (int32_t)(now - p.connParamsAt) < 0) return;
-  if (p.connParamsState == CP_WAITING) {
-    struct ble_gap_conn_desc d;
-    if (ble_gap_conn_find(p.connHandle, &d) == 0) {
-      p.connIntervalUnits = d.conn_itvl;
-      p.connLatency = d.conn_latency;
-      p.connTimeoutUnits = d.supervision_timeout;
-    }
-    connParamsSettle(p, now);
+  if (p.connParamsState == CP_DONE || !due(now, p.connParamsAt)) return;
+  if (!linkAlive(p.connHandle, p.epoch)) return;
+  struct ble_gap_conn_desc d;
+  if (ble_gap_conn_find(p.connHandle, &d) == 0) {  // EVT_CONN_PARAMS may have been dropped
+    p.connIntervalUnits = d.conn_itvl;
+    p.connLatency = d.conn_latency;
+    p.connTimeoutUnits = d.supervision_timeout;
+  }
+  if (p.connParamsState == CP_WAITING) { connParamsSettle(p, now); return; }
+  if (!resolveOs(p, now)) return;
+  uint8_t n = 0;
+  const ConnRung *ladder = connLadder(p, n);
+  if (p.connParamsTries >= n || connParamsAccepted(p, ladder[p.connParamsTries])) {
+    p.connParamsState = CP_DONE;
     return;
   }
-  if (connParamsAccepted(p)) { p.connParamsState = CP_DONE; return; }
+  const ConnRung &r = ladder[p.connParamsTries];
   struct ble_gap_upd_params cp = {};
-  cp.itvl_min = kConnItvl;
-  cp.itvl_max = p.connParamsTries == 0 ? kConnItvl : kConnItvlFallback;
+  cp.itvl_min = r.lo;
+  cp.itvl_max = r.hi;
   cp.latency = 0;
   cp.supervision_timeout = kConnTimeout;
   cp.min_ce_len = BLE_GAP_INITIAL_CONN_MIN_CE_LEN;
   cp.max_ce_len = BLE_GAP_INITIAL_CONN_MAX_CE_LEN;
+  const int rc = ble_gap_update_params(p.connHandle, &cp);
+  if (rc == BLE_HS_ENOTCONN) { p.connParamsState = CP_DONE; return; }
+  if ((rc == BLE_HS_EALREADY || rc == BLE_HS_EBUSY || rc == BLE_HS_ENOMEM) &&
+      p.connParamsBusy < kConnParamsMaxBusy) {
+    p.connParamsBusy++;  // nothing was sent: keep this rung
+    p.connParamsAt = now + kConnParamsRetryMs;
+    return;
+  }
   p.connParamsTries++;
-  if (ble_gap_update_params(p.connHandle, &cp) == 0) {
+  if (rc == 0) {
     p.connParamsState = CP_WAITING;
     p.connParamsAt = now + kConnParamsWaitMs;
   } else {
     connParamsSettle(p, now);
   }
+}
+
+static void selectOs(LinkState &p, uint8_t os, bool pinned) {
+  p.osPinned = pinned;
+  p.osProfile = os;
+  p.osProbe = PROBE_IDLE;
+  p.connParamsTries = 0;
+  p.connParamsBusy = 0;
+  p.connParamsState = CP_IDLE;
+  p.connParamsAt = millis();
+}
+
+// {"op":"set_expected_peers","count":3} / {"op":"set_os","os":"android"[,"peer":..]}. RAM only.
+static void handleTuning(const String &op, const String &who, JsonDocument &req, JsonDocument &reply) {
+  if (op == "set_expected_peers") {
+    const long n = numberArg(req["count"]);
+    if (n < 1 || n > kMaxPeers) { fail(reply, "count must be 1..3"); return; }
+    expected_peers = (uint8_t)n;
+    syncAdvertising();
+    reply["ok"] = true;
+    reply["expectedPeers"] = expected_peers;
+    reply["advertising"] = NimBLEDevice::getAdvertising()->isAdvertising();
+    return;
+  }
+  const char *s = req["os"] | "";
+  uint8_t os = OS_AUTO;
+  if (!strcmp(s, "ios")) os = OS_IOS;
+  else if (!strcmp(s, "android")) os = OS_ANDROID;
+  else if (strcmp(s, "auto") != 0) { fail(reply, "os must be auto, ios or android"); return; }
+  if (who.length()) {
+    LinkState *p = peerByAddress(who);
+    if (!p) { fail(reply, "peer not connected"); reply["peer"] = who; return; }
+    selectOs(*p, os, true);
+    reply["peer"] = peerName(*p);
+  } else {
+    defaultOs = os;
+    for (uint8_t i = 0; i < kMaxPeers; i++)
+      if (peers[i].connected && !peers[i].osPinned) selectOs(peers[i], os, false);
+  }
+  reply["ok"] = true;
+  reply["os"] = os == OS_IOS ? "ios" : os == OS_ANDROID ? "android" : "auto";
 }
 
 // Some Android HID hosts never exchange MTU and stay at 23 bytes, too small for a
@@ -1221,9 +1387,10 @@ static void applyBleEvt(const BleEvt &ev) {
         strcpy(addr, peerName(*p));
         dropPeer((uint8_t)(p - peers));
       }
-      emitDisconnected(ev.reason, addr);
       lastAdvCheck = millis();
+      boostAdvertising();
       syncAdvertising();
+      emitDisconnected(ev.reason, addr);
       return;
     }
     case EVT_AUTH: {
@@ -1283,9 +1450,17 @@ static void applyBleEvt(const BleEvt &ev) {
       JsonDocument doc;
       doc["event"] = "pair-window-closed";
       doc["peer"] = addr;
+      syncAdvertising();
       emit(doc);
       return;
     }
+    case EVT_OS_PROBE:
+      if (p && p->osProbe == PROBE_WAIT) {
+        p->osProbe = PROBE_DONE;
+        p->osProfile = ev.value == OS_ANDROID ? OS_ANDROID : OS_IOS;
+        p->connParamsAt = millis();
+      }
+      return;
   }
 }
 
@@ -1305,6 +1480,7 @@ static void reconcileLinks() {
     portEXIT_CRITICAL(&liveMux);
     if (l.epoch && !peerByEpoch(l.epoch)) server->disconnect(l.handle);
   }
+  boostAdvertising();
   syncAdvertising();
 }
 
@@ -1482,7 +1658,7 @@ static void handleTouch(uint8_t slot, const String &op, JsonDocument &req, JsonD
     j.holdMs = (uint16_t)intArg(req, "holdMs", 45, 10, 10000);
     return;
   }
-  if (!touchPress(p, c[0], c[1], kDirectWaitMs)) { fail(reply, "notify failed"); return; }
+  if (!touchPress(p, c[0], c[1], kDirectWaitMs)) { p.txDrops++; fail(reply, "notify failed"); return; }
   reply["ok"] = true;
   reply["x"] = c[0];
   reply["y"] = c[1];
@@ -1531,6 +1707,7 @@ static void handleAdmin(const String &op, String who, JsonDocument &req, JsonDoc
     fail(reply, "bond not found");
     return;
   }
+  syncAdvertising();
   fillStatus(reply);
 }
 
@@ -1542,6 +1719,10 @@ static void dispatch(JsonDocument &req, JsonDocument &reply) {
 
   if (op == "lock" || op == "unlock" || op == "pair_window" || op == "forget") {
     handleAdmin(op, peerArg, req, reply);
+    return;
+  }
+  if (op == "set_expected_peers" || op == "set_os") {
+    handleTuning(op, peerArg, req, reply);
     return;
   }
   if (peerArg.length()) {
