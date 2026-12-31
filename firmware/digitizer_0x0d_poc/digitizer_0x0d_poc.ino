@@ -130,6 +130,7 @@ struct PeerJob {
 // pending_release bits: channels that still owe a "release" report.
 enum : uint8_t { REL_TOUCH = 1, REL_KEYBOARD = 2, REL_CONSUMER = 4 };
 enum ConnParamsState : uint8_t { CP_IDLE = 0, CP_WAITING = 1, CP_DONE = 2 };
+enum MtuState : uint8_t { MTU_IDLE = 0, MTU_PENDING, MTU_SENT, MTU_DONE };
 // TS_LIFT owes the Count=1 lift frame, TS_CLEAR owes the empty Count=0 frame.
 enum TouchState : uint8_t { TS_UP = 0, TS_DOWN, TS_LIFT, TS_CLEAR };
 
@@ -161,6 +162,9 @@ struct LinkState {
   uint16_t connLatency = 0;
   uint16_t connTimeoutUnits = 0;   // 10 ms units
   uint16_t mtu = 23;
+  uint32_t mtuAt = 0;
+  uint8_t mtuState = MTU_IDLE;
+  uint8_t mtuTries = 0;
   uint32_t notifyOk = 0;
   uint32_t notifyFail = 0;
   PeerJob job;
@@ -1100,6 +1104,53 @@ static void serviceConnParams(LinkState &p, uint32_t now) {
   }
 }
 
+// Some Android HID hosts never exchange MTU and stay at 23 bytes, too small for a
+// TouchReport. The phone gets a head start (iOS exchanges on its own), then we ask.
+static constexpr uint16_t kPreferredMtu = 256;
+static constexpr uint16_t kMinMtu = sizeof(TouchReport) + 3;  // report + ATT header = 34
+static constexpr uint32_t kMtuDelayMs = 500;
+static constexpr uint32_t kMtuRetryMs = 500;
+static constexpr uint8_t kMtuMaxTries = 1 + 5;
+static constexpr uint32_t kMtuWaitMs = 2000;
+static_assert(kPreferredMtu >= kMinMtu, "preferred MTU too small for TouchReport");
+
+static void serviceMtu(LinkState &p, uint32_t now) {
+  if (p.mtuState == MTU_DONE) return;
+  if (p.mtuState == MTU_IDLE) {
+    // Armed here so every adoption path (connect, auth, identity, subscribe) is covered.
+    if (!(p.encrypted || p.subTouch || p.subKeyboard || p.subConsumer)) return;
+    p.mtuState = MTU_PENDING;
+    p.mtuAt = now + kMtuDelayMs;
+    return;
+  }
+  if (p.mtu >= kMinMtu) { p.mtuState = MTU_DONE; return; }
+  if (!due(now, p.mtuAt) || !linkAlive(p.connHandle, p.epoch)) return;
+
+  const uint16_t mtu = ble_att_mtu(p.connHandle);  // EVT_MTU may have been dropped
+  if (mtu) p.mtu = mtu;
+  if (!mtu || mtu >= kMinMtu || p.mtuState == MTU_SENT) { p.mtuState = MTU_DONE; return; }
+
+  p.mtuTries++;
+  // The negotiated value arrives as EVT_MTU. NimBLE allows one exchange per link.
+  const int rc = ble_gattc_exchange_mtu(p.connHandle, nullptr, nullptr);
+  switch (rc) {
+    case 0:
+    case BLE_HS_EALREADY:  // the phone exchanged first
+      p.mtuState = MTU_SENT;
+      p.mtuAt = now + kMtuWaitMs;
+      return;
+    case BLE_HS_ENOTCONN:
+    case BLE_HS_EINVAL:
+    case BLE_HS_ENOTSUP:
+      p.mtuState = MTU_DONE;
+      return;
+    default:  // BLE_HS_EBUSY, BLE_HS_ENOMEM, BLE_HS_EAGAIN...: nothing was sent
+      if (p.mtuTries >= kMtuMaxTries) p.mtuState = MTU_DONE;
+      else p.mtuAt = now + kMtuRetryMs;
+      return;
+  }
+}
+
 static void clearSlot(uint8_t slot) {
   const uint32_t gen = peers[slot].generation + 1;
   peers[slot] = LinkState();
@@ -1401,7 +1452,7 @@ static void handleTouch(uint8_t slot, const String &op, JsonDocument &req, JsonD
   LinkState &p = peers[slot];
   if (!p.subTouch) { fail(reply, "touch not subscribed"); return; }
   if (!liftOk(req)) { fail(reply, "lift is always staged"); return; }
-  if (sizeof(TouchReport) + 3 > ble_att_mtu(p.connHandle)) { fail(reply, "mtu too small"); return; }
+  if (ble_att_mtu(p.connHandle) < kMinMtu) { fail(reply, "mtu too small"); return; }
 
   if (op == "touch_swipe") {
     static const char *const names[] = {"x1", "y1", "x2", "y2"};
@@ -1624,6 +1675,7 @@ void setup() {
   NimBLEDevice::init(gBleName.c_str());
   growMsysPool();
   NimBLEDevice::setPower(9);  // dBm
+  NimBLEDevice::setMTU(kPreferredMtu);  // after init(): ble_att_init() resets it
   // Bonding + Secure Connections, no MITM: Just Works, as iOS bonds HID.
   NimBLEDevice::setSecurityAuth(true, false, true);
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
@@ -1752,6 +1804,7 @@ void loop() {
       eventFor(i, "recover-unstick");
       server->disconnect(p.connHandle);
     }
+    serviceMtu(p, millis());
     serviceConnParams(p, millis());
   }
 
